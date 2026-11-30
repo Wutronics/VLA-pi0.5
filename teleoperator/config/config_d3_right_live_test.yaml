@@ -25,6 +25,22 @@ robot:
   tracking_status_interval_ms: 200
   command_log_path: artifacts/evaluation/d3-right-live-test.jsonl
 
+  # Right-hand CAN gripper.  Trigger values were observed at 512--514 at rest;
+  # 512--3584 is the Qnbot analogue-trigger calibration range.  The reference
+  # is captured on teleoperation entry, so entry itself never moves the gripper.
+  gripper:
+    enabled: true
+    joystick_index: 5
+    input_min: 512
+    input_max: 3584
+    min_opening_m: 0.0
+    max_opening_m: 0.077
+    max_delta_m: 0.060
+    force_n: 3.0
+    min_command_delta_m: 0.0005
+    min_command_interval_s: 0.10
+    close_on_trigger: true
+
   joint_limits_rad:
     - [-2.7925, 2.7925]
     - [-3.1416, 0.2618]
@@ -71,7 +87,7 @@ DATASET_NAME: d3_right_exo_teleop
 OUTPUT_ROOT: data/datasets_v3/d3_right
 ROBOT_TYPE: d3_right
 FPS: 30
-NUM_JOINTS: 7
+NUM_JOINTS: 8
 CAMERA_WIDTH: 640
 CAMERA_HEIGHT: 480
 CAMERA_INDICES: []
@@ -86,17 +102,20 @@ dashboard:
   status_hz: 10
   preview_fps: 15
 
-# Add real cameras here once hardware is available.  Prefer a stable
-# /dev/v4l/by-id path rather than /dev/video0, whose number may change after a
-# reboot.  Leave empty while no camera is connected; the dashboard will show
-# an explicit "not configured" state.
-cameras: []
-# cameras:
-#   - name: right_wrist
-#     device: /dev/v4l/by-id/usb-YOUR_CAMERA-if00-video-index0
-#     width: 640
-#     height: 480
-#     fps: 30
+# The two collection cameras use stable /dev/v4l/by-id paths rather than a
+# volatile /dev/videoN number.  Recording is rejected if either configured
+# camera is unavailable, so each episode always has both viewpoints.
+cameras:
+  - name: first_person
+    device: /dev/v4l/by-id/usb-WebCamera_WebCamera_202509021958-video-index0
+    width: 640
+    height: 480
+    fps: 30
+  - name: right_wrist
+    device: /dev/v4l/by-id/usb-icSpring_WebCamera_20240603201703-video-index0
+    width: 640
+    height: 480
+    fps: 30
 
 name_lists:
   state_names:
@@ -107,6 +126,16 @@ name_lists:
     - joint4_right
     - joint5_right
     - joint6_right
+    - gripper_right_opening_m
+  action_names:
+    - joint0_right
+    - joint1_right
+    - joint2_right
+    - joint3_right
+    - joint4_right
+    - joint5_right
+    - joint6_right
+    - gripper_right_target_m
   joystick_names: [L_axis_x, L_axis_y, L_trigger, R_axis_x, R_axis_y, R_trigger]
   button_names: [L_B0, L_B1, L_B2, L_B3, R_B0, R_B1, R_B2, R_B3]
 
@@ -116,7 +145,7 @@ feature_specs:
     ref_name_list: state_names
   action:
     dtype: float32
-    ref_name_list: state_names
+    ref_name_list: action_names
   observation.joystick:
     dtype: float32
     ref_name_list: joystick_names

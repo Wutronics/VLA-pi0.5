@@ -60,6 +60,22 @@ class _FakeD3Client:
         self.calls.append(("track_right_joint", (targets, eeff_pos)))
         return 1
 
+    def get_right_eeff_connect(self) -> bool:
+        self.calls.append(("get_right_eeff_connect", None))
+        return True
+
+    def get_right_eeff_state(self) -> int:
+        self.calls.append(("get_right_eeff_state", None))
+        return 1
+
+    def get_right_gripper_pos(self) -> float:
+        self.calls.append(("get_right_gripper_pos", None))
+        return 0.04
+
+    def set_right_gripper(self, pos: float, tau: float = 10.0) -> int:
+        self.calls.append(("set_right_gripper", (pos, tau)))
+        return 1
+
     def task_stop(self) -> int:
         self.calls.append(("task_stop", None))
         return 1
@@ -107,7 +123,7 @@ class D3RightArmSafetyAdapterTest(unittest.TestCase):
 
     def test_rejects_target_above_step_limit_without_sending_motion(self) -> None:
         self.adapter.arm_motion()
-        with self.assertRaisesRegex(SafetyViolation, "step limit"):
+        with self.assertRaisesRegex(SafetyViolation, "feedback-error limit"):
             self.adapter.move_joint([0.06] + [0.0] * 6, duration_s=3.0)
         self.assertFalse(any(name == "move_right_joint" for name, _ in self.client.calls))
 
@@ -137,6 +153,57 @@ class D3RightArmSafetyAdapterTest(unittest.TestCase):
         self.assertTrue(any(name == "task_stop" for name, _ in self.client.calls))
         with self.assertRaisesRegex(SafetyViolation, "motion is not armed"):
             adapter.track_joint([0.02] + [0.0] * 6)
+
+    def test_tracking_hot_path_reads_only_right_feedback(self) -> None:
+        adapter = D3RightArmSafetyAdapter(
+            self.client,
+            RightArmSafetyConfig(
+                tracking_enabled=True,
+                global_task_stop_verified=True,
+                max_joint_step_rad=0.05,
+            ),
+        )
+        adapter.arm_motion()
+        self.client.calls.clear()
+
+        adapter.track_joint([0.01] + [0.0] * 6)
+
+        call_names = [name for name, _ in self.client.calls]
+        self.assertIn("get_right_joint_pos", call_names)
+        self.assertIn("track_right_joint", call_names)
+        self.assertNotIn("get_left_config", call_names)
+        self.assertNotIn("get_right_config", call_names)
+        self.assertNotIn("get_left_status", call_names)
+        self.assertNotIn("get_left_joint_pos", call_names)
+        self.assertNotIn("get_right_joint_vel", call_names)
+
+    def test_tracking_clamps_feedback_lead_without_stopping(self) -> None:
+        adapter = D3RightArmSafetyAdapter(
+            self.client,
+            RightArmSafetyConfig(
+                tracking_enabled=True,
+                global_task_stop_verified=True,
+                max_joint_step_rad=0.05,
+            ),
+        )
+        adapter.arm_motion()
+
+        sent = adapter.track_joint([0.20] + [0.0] * 6)
+
+        self.assertAlmostEqual(sent[0], 0.05)
+        track_calls = [
+            payload for name, payload in self.client.calls if name == "track_right_joint"
+        ]
+        self.assertEqual(track_calls[-1], ([0.05] + [0.0] * 6, -1.0))
+
+    def test_gripper_requires_arm_preflight_then_uses_right_endpoint_only(self) -> None:
+        with self.assertRaisesRegex(SafetyViolation, "motion is not armed"):
+            self.adapter.set_right_gripper(0.03, force_n=3.0)
+        self.adapter.arm_motion()
+        self.assertEqual(self.adapter.read_right_gripper(), 0.04)
+        self.assertEqual(self.adapter.set_right_gripper(0.03, force_n=3.0), 0.03)
+        calls = [payload for name, payload in self.client.calls if name == "set_right_gripper"]
+        self.assertEqual(calls, [(0.03, 3.0)])
 
 
 if __name__ == "__main__":

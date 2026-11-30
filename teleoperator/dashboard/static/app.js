@@ -12,6 +12,24 @@ function metric(label, value) {
   return `<div class="metric"><span>${label}</span><strong>${value ?? '—'}</strong></div>`;
 }
 
+function startCameraStream(image, name) {
+  if (image.dataset.streamStarted || image.dataset.retrying) return;
+  image.dataset.streamStarted = 'true';
+  image.onerror = () => {
+    // A collector/dashboard startup race, a dashboard restart, or an
+    // interrupted MJPEG response must not leave a permanently broken image.
+    delete image.dataset.streamStarted;
+    if (image.dataset.retrying) return;
+    image.dataset.retrying = 'true';
+    window.setTimeout(() => {
+      delete image.dataset.retrying;
+      startCameraStream(image, name);
+    }, 500);
+  };
+  image.onload = () => { delete image.dataset.retrying; };
+  image.src = `/stream/${encodeURIComponent(name)}?t=${Date.now()}`;
+}
+
 function renderCameras(cameras) {
   const container = el('cameras');
   const entries = Object.entries(cameras || {});
@@ -35,10 +53,7 @@ function renderCameras(cameras) {
     card.classList.toggle('camera-error', !camera.healthy);
     if (camera.healthy) {
       const image = card.querySelector('img');
-      if (!image.dataset.streamStarted) {
-        image.src = `/stream/${encodeURIComponent(name)}?t=${Date.now()}`;
-        image.dataset.streamStarted = 'true';
-      }
+      startCameraStream(image, name);
     }
   }
 }

@@ -37,7 +37,12 @@ class TelemetryPublisher:
         self._zmq = zmq
         self._context = zmq.Context.instance()
         self._socket = self._context.socket(zmq.PUB)
-        self._socket.setsockopt(zmq.SNDHWM, 1)
+        # One dashboard update contains a status message plus one preview per
+        # configured camera.  A HWM of 1 lets the status message crowd out the
+        # second camera frame, which makes a healthy two-camera setup look
+        # black in the browser.  This remains deliberately small and lossy so
+        # monitoring can never back-pressure the control loop.
+        self._socket.setsockopt(zmq.SNDHWM, 16)
         self._socket.setsockopt(zmq.LINGER, 0)
         self._socket.bind(endpoint)
         self.endpoint = endpoint

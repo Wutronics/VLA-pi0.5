@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, StreamingResponse
 
 
@@ -54,7 +54,10 @@ def _subscriber_loop(endpoint: str, store: DashboardStore) -> None:
 
     context = zmq.Context.instance()
     socket = context.socket(zmq.SUB)
-    socket.setsockopt(zmq.RCVHWM, 2)
+    # Accept one status message and all configured previews from a burst.  The
+    # dashboard remains lossy by design, but a two-camera setup must not drop
+    # the second frame merely because the status arrived first.
+    socket.setsockopt(zmq.RCVHWM, 16)
     socket.setsockopt(zmq.LINGER, 0)
     socket.setsockopt(zmq.SUBSCRIBE, b"")
     socket.connect(endpoint)
@@ -115,9 +118,6 @@ def create_app(endpoint: str) -> FastAPI:
 
     @app.get("/stream/{camera_name}")
     async def stream(camera_name: str) -> StreamingResponse:
-        if store.frame(camera_name) is None:
-            raise HTTPException(status_code=404, detail="camera has not published a frame")
-
         async def mjpeg():
             last_sequence = None
             while True:
@@ -128,6 +128,10 @@ def create_app(endpoint: str) -> FastAPI:
                     if sequence != last_sequence:
                         last_sequence = sequence
                         yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
+                # A browser can open the page between the status and first
+                # frame messages.  Keep the stream open during that short
+                # gap instead of returning a one-shot 404 that an <img> will
+                # not automatically retry.
                 await asyncio.sleep(1.0 / 20.0)
 
         return StreamingResponse(mjpeg(), media_type="multipart/x-mixed-replace; boundary=frame")

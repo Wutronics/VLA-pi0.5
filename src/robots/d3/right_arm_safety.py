@@ -32,6 +32,10 @@ class D3Client(Protocol):
         self, targets: list[float], desire_time: float, is_sync: bool
     ) -> int: ...
     def track_right_joint(self, targets: list[float], eeff_pos: float = -1.0) -> int: ...
+    def get_right_eeff_connect(self) -> bool: ...
+    def get_right_eeff_state(self) -> int: ...
+    def get_right_gripper_pos(self) -> float: ...
+    def set_right_gripper(self, pos: float, tau: float = 10.0) -> int: ...
     def task_stop(self) -> int: ...
     def disconnect(self) -> int: ...
 
@@ -50,6 +54,7 @@ class RightArmSafetyConfig:
     require_position_mode: bool = True
     tracking_enabled: bool = False
     stale_command_timeout_s: float = 0.25
+    tracking_status_interval_s: float = 0.2
     global_task_stop_verified: bool = False
     log_path: Path | None = None
 
@@ -106,6 +111,8 @@ class D3RightArmSafetyAdapter:
         self._motion_armed = False
         self._tracking_active = False
         self._last_tracking_command_monotonic: float | None = None
+        self._last_tracking_status_check_monotonic: float | None = None
+        self._right_joint_limits: tuple[tuple[float, float], ...] | None = None
         self._closed = False
 
     @classmethod
@@ -181,6 +188,8 @@ class D3RightArmSafetyAdapter:
         if self._closed:
             raise SafetyViolation("adapter is closed.")
         snapshot = self.read_snapshot()
+        self._right_joint_limits = snapshot.right_joint_limits_rad
+        self._last_tracking_status_check_monotonic = time.monotonic()
         self._motion_armed = True
         self._log("motion_armed", right_joint_position_rad=snapshot.right_joint_position_rad)
         return snapshot
@@ -189,19 +198,24 @@ class D3RightArmSafetyAdapter:
         self._motion_armed = False
         self._tracking_active = False
         self._last_tracking_command_monotonic = None
+        self._last_tracking_status_check_monotonic = None
         self._log("motion_disarmed", reason=reason)
 
     def _validate_target(self, target_rad: Iterable[float], snapshot: RightArmSnapshot) -> tuple[float, ...]:
         target = _finite_vector(target_rad, "right-arm target")
         if not _within_limits(target, snapshot.right_joint_limits_rad):
             raise SafetyViolation("right-arm target is outside delivered SDK limits.")
-        largest_step = max(
+        step_errors = tuple(
             abs(target_value - current_value)
             for target_value, current_value in zip(target, snapshot.right_joint_position_rad)
         )
+        largest_step = max(step_errors)
         if largest_step > self._config.max_joint_step_rad:
+            joint = step_errors.index(largest_step)
             raise SafetyViolation(
-                "right-arm target exceeds the configured per-command joint-step limit."
+                "right-arm target exceeds the configured feedback-error limit: "
+                f"J{joint}={math.degrees(largest_step):.3f} deg > "
+                f"{math.degrees(self._config.max_joint_step_rad):.3f} deg."
             )
         return target
 
@@ -229,7 +243,7 @@ class D3RightArmSafetyAdapter:
         )
         return after
 
-    def track_joint(self, target_rad: Iterable[float]) -> None:
+    def track_joint(self, target_rad: Iterable[float]) -> tuple[float, ...]:
         """Transmit one right-arm tracking target when continuous control is enabled."""
         if not self._config.tracking_enabled:
             raise SafetyViolation("tracking is disabled in the safety configuration.")
@@ -237,15 +251,113 @@ class D3RightArmSafetyAdapter:
             raise SafetyViolation("tracking requires a verified global task_stop path.")
         if not self._motion_armed:
             raise SafetyViolation("motion is not armed; call arm_motion() after preflight.")
-        snapshot = self.read_snapshot()
-        target = self._validate_target(target_rad, snapshot)
+        if self._right_joint_limits is None:
+            raise SafetyViolation("right-arm limits are unavailable; repeat arm_motion().")
+
+        # A full snapshot performs several independent SDK round trips.  That
+        # is appropriate for preflight but makes a tracking loop unnecessarily
+        # slow.  During tracking, read the right-arm feedback every cycle and
+        # re-check its controller state at a slower bounded interval.
+        now = time.monotonic()
+        status_interval = self._config.tracking_status_interval_s
+        if not math.isfinite(status_interval) or status_interval <= 0:
+            raise SafetyViolation("tracking status interval must be finite and positive.")
+        if (
+            self._last_tracking_status_check_monotonic is None
+            or now - self._last_tracking_status_check_monotonic >= status_interval
+        ):
+            status = dict(self._client.get_right_status())
+            if self._config.require_servo_enabled and status.get("servo") != 1:
+                raise SafetyViolation("right-arm servo is not enabled.")
+            if self._config.require_position_mode and status.get("fsm_state") != "POSITION":
+                raise SafetyViolation("right arm is not in POSITION mode.")
+            if status.get("motion_state") != 1:
+                raise SafetyViolation("right arm is not motion-ready.")
+            self._last_tracking_status_check_monotonic = now
+
+        requested_target = _finite_vector(target_rad, "right-arm target")
+        if not _within_limits(requested_target, self._right_joint_limits):
+            raise SafetyViolation("right-arm target is outside delivered SDK limits.")
+        feedback = _finite_vector(
+            self._client.get_right_joint_pos(), "right positions"
+        )
+        step_errors = tuple(
+            abs(target_value - current_value)
+            for target_value, current_value in zip(requested_target, feedback)
+        )
+        largest_step = max(step_errors)
+        target = requested_target
+        if largest_step > self._config.max_joint_step_rad:
+            # In a continuous stream, a fast operator target can legitimately
+            # lead physical feedback.  Saturate that lead instead of dropping
+            # the whole control session; malformed and out-of-limit targets
+            # are still rejected above.
+            tolerance = self._config.max_joint_step_rad
+            target = tuple(
+                current + max(-tolerance, min(tolerance, requested - current))
+                for requested, current in zip(requested_target, feedback)
+            )
+            self._log(
+                "right_track_joint_feedback_clamped",
+                requested_target_rad=requested_target,
+                sent_target_rad=target,
+                feedback_rad=feedback,
+                largest_error_rad=largest_step,
+            )
         result = self._client.track_right_joint(list(target), -1.0)
         if result != 1:
             self.disarm_motion("vendor_track_right_joint_rejected")
             raise SafetyViolation(f"vendor track_right_joint returned {result!r}.")
         self._tracking_active = True
         self._last_tracking_command_monotonic = time.monotonic()
-        self._log("right_track_joint_sent", target_rad=target)
+        self._log(
+            "right_track_joint_sent",
+            target_rad=target,
+            requested_target_rad=requested_target,
+        )
+        return target
+
+    def read_right_gripper(self) -> float:
+        """Read the right gripper opening after validating its online state.
+
+        This is deliberately separate from arm state: a powered but
+        unrecognised end-effector must not silently become part of a recorded
+        demonstration.
+        """
+        if not bool(self._client.get_right_eeff_connect()):
+            raise SafetyViolation("right gripper is not connected.")
+        if int(self._client.get_right_eeff_state()) != 1:
+            raise SafetyViolation("right gripper is not in normal state.")
+        opening_m = float(self._client.get_right_gripper_pos())
+        if not math.isfinite(opening_m):
+            raise SafetyViolation("right gripper opening is not finite.")
+        return opening_m
+
+    def set_right_gripper(self, opening_m: float, *, force_n: float) -> float:
+        """Send one bounded right-gripper command after arm preflight.
+
+        The caller owns application-level rate limiting.  This boundary only
+        permits a command while the same explicit live-session preflight that
+        arms right-arm tracking remains valid.
+        """
+        if not self._motion_armed:
+            raise SafetyViolation("motion is not armed; call arm_motion() after preflight.")
+        if not math.isfinite(opening_m) or not math.isfinite(force_n):
+            raise SafetyViolation("right gripper command contains NaN or infinity.")
+        if opening_m < 0.0 or opening_m > 0.077:
+            raise SafetyViolation("right gripper opening must be within [0, 0.077] m.")
+        if force_n <= 0.0 or force_n > 10.0:
+            raise SafetyViolation("right gripper force must be within (0, 10] N.")
+        self.read_right_gripper()
+        result = self._client.set_right_gripper(float(opening_m), float(force_n))
+        if result != 1:
+            raise SafetyViolation(f"vendor set_right_gripper returned {result!r}.")
+        self._log(
+            "right_gripper_command_sent",
+            opening_m=float(opening_m),
+            force_n=float(force_n),
+        )
+        return float(opening_m)
 
     def enforce_watchdog(self) -> None:
         """Stop a stale tracking stream only after global stop has been verified."""

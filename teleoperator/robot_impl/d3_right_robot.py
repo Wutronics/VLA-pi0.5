@@ -126,6 +126,38 @@ class D3RightArmController(BaseRobotController):
         self._last_command_time: float | None = None
         self._last_rate_limit_report = 0.0
 
+        gripper = dict(self.cfg.get("gripper", {}))
+        self._gripper_enabled = bool(gripper.get("enabled", False))
+        self._gripper_input_index = int(gripper.get("joystick_index", 5))
+        self._gripper_input_min = float(gripper.get("input_min", 512.0))
+        self._gripper_input_max = float(gripper.get("input_max", 3584.0))
+        self._gripper_min_m = float(gripper.get("min_opening_m", 0.0))
+        self._gripper_max_m = float(gripper.get("max_opening_m", 0.077))
+        self._gripper_max_delta_m = float(gripper.get("max_delta_m", 0.060))
+        self._gripper_force_n = float(gripper.get("force_n", 3.0))
+        self._gripper_min_delta_m = float(gripper.get("min_command_delta_m", 0.0005))
+        self._gripper_min_interval_s = float(gripper.get("min_command_interval_s", 0.10))
+        self._gripper_close_on_trigger = bool(gripper.get("close_on_trigger", True))
+        if self._gripper_enabled:
+            if self._gripper_input_index < 0:
+                raise ValueError("gripper.joystick_index must be non-negative")
+            if not self._gripper_input_min < self._gripper_input_max:
+                raise ValueError("gripper input_min must be smaller than input_max")
+            if not 0.0 <= self._gripper_min_m < self._gripper_max_m <= 0.077:
+                raise ValueError("gripper opening bounds must be within [0, 0.077] m")
+            if not 0.0 < self._gripper_max_delta_m <= self._gripper_max_m - self._gripper_min_m:
+                raise ValueError("gripper max_delta_m must fit within opening bounds")
+            if not 0.0 < self._gripper_force_n <= 10.0:
+                raise ValueError("gripper force_n must be within (0, 10]")
+            if self._gripper_min_delta_m < 0.0 or self._gripper_min_interval_s <= 0.0:
+                raise ValueError("gripper command thresholds must be non-negative/positive")
+        self._gripper_reference_input: float | None = None
+        self._gripper_reference_m: float | None = None
+        self._latest_gripper_command_m = float(
+            gripper.get("dry_run_initial_opening_m", self._gripper_max_m)
+        )
+        self._last_gripper_command_time: float | None = None
+
     def _selected_exo(self, right_target: Iterable[float]) -> np.ndarray:
         return _vector7(right_target, "right exoskeleton target")[self._indices]
 
@@ -171,6 +203,11 @@ class D3RightArmController(BaseRobotController):
         self._latest_command = np.asarray(snapshot.right_joint_position_rad, dtype=np.float64)
         self._latest_velocity.fill(0.0)
         self._last_command_time = None
+        if self._gripper_enabled:
+            opening_m = self._adapter.read_right_gripper()
+            if not self._gripper_min_m <= opening_m <= self._gripper_max_m:
+                raise SafetyViolation("right gripper feedback is outside configured opening bounds")
+            self._latest_gripper_command_m = opening_m
         return True
 
     def close(self):
@@ -191,7 +228,70 @@ class D3RightArmController(BaseRobotController):
         self._latest_command = self._robot_reference.copy()
         self._latest_velocity.fill(0.0)
         self._last_command_time = None
+        self._gripper_reference_input = None
+        self._gripper_reference_m = None
+        self._last_gripper_command_time = None
         print("[D3] 已捕获相对映射参考姿态；机器人未运动")
+
+    def _gripper_trigger_normalized(self, joystick: Iterable[float]) -> float:
+        values = np.asarray(list(joystick), dtype=np.float64)
+        if values.ndim != 1 or len(values) <= self._gripper_input_index:
+            raise SafetyViolation("gripper joystick input is unavailable")
+        raw = float(values[self._gripper_input_index])
+        if not math.isfinite(raw):
+            raise SafetyViolation("gripper joystick input is not finite")
+        return float(np.clip(
+            (raw - self._gripper_input_min)
+            / (self._gripper_input_max - self._gripper_input_min),
+            0.0,
+            1.0,
+        ))
+
+    def capture_gripper_reference(self, joystick: np.ndarray) -> None:
+        """Capture trigger/opening references without commanding the gripper."""
+        if not self._gripper_enabled:
+            return
+        trigger = self._gripper_trigger_normalized(joystick)
+        if self._adapter is None:
+            opening_m = self._latest_gripper_command_m
+        else:
+            opening_m = self._adapter.read_right_gripper()
+        self._gripper_reference_input = trigger
+        self._gripper_reference_m = float(opening_m)
+        self._latest_gripper_command_m = float(opening_m)
+        self._last_gripper_command_time = None
+        print("[D3] 已捕获右夹爪/扳机参考值；夹爪未运动")
+
+    def set_gripper_input(self, joystick: np.ndarray) -> None:
+        """Map the right trigger to a bounded relative gripper command."""
+        if not self._gripper_enabled:
+            return
+        if self._gripper_reference_input is None or self._gripper_reference_m is None:
+            self.capture_gripper_reference(joystick)
+            return
+        trigger = self._gripper_trigger_normalized(joystick)
+        delta = (trigger - self._gripper_reference_input) * self._gripper_max_delta_m
+        if self._gripper_close_on_trigger:
+            delta = -delta
+        target_m = float(np.clip(
+            self._gripper_reference_m + delta,
+            self._gripper_min_m,
+            self._gripper_max_m,
+        ))
+        now = time.monotonic()
+        recently_sent = (
+            self._last_gripper_command_time is not None
+            and now - self._last_gripper_command_time < self._gripper_min_interval_s
+        )
+        if (
+            abs(target_m - self._latest_gripper_command_m) < self._gripper_min_delta_m
+            or recently_sent
+        ):
+            return
+        if self._adapter is not None:
+            self._adapter.set_right_gripper(target_m, force_n=self._gripper_force_n)
+        self._latest_gripper_command_m = target_m
+        self._last_gripper_command_time = now
 
     def _map_target(self, right_target: Iterable[float]) -> np.ndarray:
         if self._exo_reference is None or self._robot_reference is None:
@@ -278,13 +378,22 @@ class D3RightArmController(BaseRobotController):
 
     def get_joint_state(self) -> np.ndarray:
         if self._adapter is None:
-            return self._dry_state.astype(np.float32, copy=True)
+            state = self._dry_state.astype(np.float32, copy=True)
+            if self._gripper_enabled:
+                state = np.concatenate((state, [self._latest_gripper_command_m])).astype(np.float32)
+            return state
         snapshot = self._adapter.read_snapshot()
-        return np.asarray(snapshot.right_joint_position_rad, dtype=np.float32)
+        state = np.asarray(snapshot.right_joint_position_rad, dtype=np.float32)
+        if self._gripper_enabled:
+            state = np.concatenate((state, [self._adapter.read_right_gripper()])).astype(np.float32)
+        return state
 
     def action_for_dataset(self, exo_action: np.ndarray) -> np.ndarray:
         del exo_action
-        return self._latest_command.astype(np.float32, copy=True)
+        action = self._latest_command.astype(np.float32, copy=True)
+        if self._gripper_enabled:
+            action = np.concatenate((action, [self._latest_gripper_command_m])).astype(np.float32)
+        return action
 
     def telemetry_snapshot(self) -> dict[str, object]:
         """Return a read-only health snapshot for the local dashboard.
@@ -303,6 +412,9 @@ class D3RightArmController(BaseRobotController):
                 self._exo_reference is not None and self._robot_reference is not None
             ),
         }
+        if self._gripper_enabled:
+            result["gripper_command_m"] = self._latest_gripper_command_m
+            result["gripper_reference_captured"] = self._gripper_reference_m is not None
         if self._adapter is None:
             return result
         try:
@@ -311,6 +423,8 @@ class D3RightArmController(BaseRobotController):
             result["feedback_joint_rad"] = feedback.tolist()
             result["right_status"] = snapshot.right_status
             result["left_status"] = snapshot.left_status
+            if self._gripper_enabled:
+                result["gripper_feedback_m"] = self._adapter.read_right_gripper()
             if self._joint_limits is not None:
                 margin = np.minimum(
                     feedback - self._joint_limits[:, 0],
@@ -331,6 +445,9 @@ class D3RightArmController(BaseRobotController):
         self._robot_reference = None
         self._latest_velocity.fill(0.0)
         self._last_command_time = None
+        self._gripper_reference_input = None
+        self._gripper_reference_m = None
+        self._last_gripper_command_time = None
 
     def tick(self):
         if self._adapter is not None:

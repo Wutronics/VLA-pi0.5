@@ -533,6 +533,7 @@ class ExoTeleopRecorder:
                         self.robot_ctrl.align_for_teleop(
                             left_target, right_target, duration=2.0, frequency=100
                         )
+                        self.robot_ctrl.capture_gripper_reference(exo_data["joystick"])
                         if self.robot_ctrl.alignment_moves_robot:
                             time.sleep(3)
                         self.state = self.State.TELEOP
@@ -621,6 +622,7 @@ class ExoTeleopRecorder:
                     left_target = action[:7].tolist()
                     right_target = action[7:].tolist()
                     self.robot_ctrl.set_joint_target(left_target, right_target, duration=2.0, frequency=100)
+                    self.robot_ctrl.set_gripper_input(exo_data["joystick"])
 
                 # ========== 性能打印 ==========
                 if self.state == self.State.RECORDING and now - self.last_report >= 5 and self.add_frame_times:

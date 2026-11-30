@@ -33,6 +33,18 @@ class BaseRobotController(ABC):
         """返回实际命令空间中的动作，默认保持旧版双臂 14 维格式。"""
         return np.asarray(exo_action, dtype=np.float32)
 
+    def capture_gripper_reference(self, joystick: np.ndarray) -> None:
+        """Capture an operator reference for an optional end-effector input.
+
+        Legacy controllers have no end-effector command path, so this is a
+        deliberate no-op unless a concrete implementation overrides it.
+        """
+        del joystick
+
+    def set_gripper_input(self, joystick: np.ndarray) -> None:
+        """Apply an optional end-effector input without changing arm targets."""
+        del joystick
+
     def stop_motion(self, reason: str = "operator_requested"):
         """停止当前遥操作任务；不支持停止接口的旧控制器保持原行为。"""
         return None
