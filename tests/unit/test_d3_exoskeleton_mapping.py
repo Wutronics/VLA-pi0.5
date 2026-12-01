@@ -16,8 +16,10 @@ class _StartupAdapter:
     def __init__(self, current: list[float]) -> None:
         self.current = list(current)
         self.move_calls: list[tuple[list[float], float]] = []
+        self.track_calls: list[list[float]] = []
         self.workspace_targets: list[list[float]] = []
         self.disarm_reasons: list[str] = []
+        self.settle_target: list[float] | None = None
 
     def read_snapshot(self):
         return SimpleNamespace(
@@ -39,6 +41,11 @@ class _StartupAdapter:
     def move_joint(self, target: list[float], *, duration_s: float):
         self.move_calls.append((list(target), duration_s))
         self.current = list(target)
+
+    def track_joint(self, target: list[float]):
+        self.track_calls.append(list(target))
+        self.current = list(self.settle_target if self.settle_target is not None else target)
+        return tuple(target)
 
     def disarm_motion(self, reason: str) -> None:
         self.disarm_reasons.append(reason)
@@ -218,13 +225,12 @@ class D3ExoskeletonMappingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "only one"):
             D3RightArmController(config)
 
-    def test_near_final_startup_state_uses_position_target_resume(self) -> None:
+    def test_resume_corridor_uses_small_step_tracking_without_other_joint_gate(self) -> None:
         config = _config()
         config["startup_trajectory"] = {
             "enabled": True,
             "resume_j1_percent_range": [40.0, 60.0],
             "resume_j4_max_percent": 20.0,
-            "resume_duration_s": 3.0,
             "waypoints": [
                 {"name": "P0", "joint_rad": [0.0] * 7},
                 {"name": "P3", "joint_rad": [0.01, 0.0, 0.0, -1.54, 0.0, 0.0, 0.0]},
@@ -235,6 +241,7 @@ class D3ExoskeletonMappingTest(unittest.TestCase):
         # The remaining joints are deliberately far from P3: they must not
         # affect the resume decision.
         adapter = _StartupAdapter([0.5, 0.2, -0.8, -1.54, 0.6, -0.5, 0.7])
+        adapter.settle_target = [0.01, 0.0, 0.0, -1.54, 0.0, 0.0, 0.0]
         controller._adapter = adapter  # type: ignore[assignment]
 
         with patch.dict(
@@ -244,7 +251,8 @@ class D3ExoskeletonMappingTest(unittest.TestCase):
         ):
             controller._move_along_startup_trajectory()
 
-        self.assertEqual(adapter.move_calls, [([0.01, 0.0, 0.0, -1.54, 0.0, 0.0, 0.0], 3.0)])
+        self.assertEqual(adapter.move_calls, [])
+        self.assertGreaterEqual(len(adapter.track_calls), 1)
         self.assertEqual(adapter.disarm_reasons, ["startup_trajectory_resume_completed"])
 
 

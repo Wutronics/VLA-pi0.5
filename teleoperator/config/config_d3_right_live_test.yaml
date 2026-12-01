@@ -16,9 +16,6 @@ robot:
   max_command_step_deg: 3.0
   # 目标领先真实反馈超过该窗口时钳制目标，不退出遥操作。
   max_feedback_error_deg: 10.0
-  # 仅用于启动恢复的厂商点到点位置目标；P2→P3 已人工确认的 J1 变化为约 30°。
-  # 不影响高频 track_right_joint 的 10°反馈窗口。
-  max_position_target_error_deg: 35.0
   max_velocity_deg_s: 45.0
   max_acceleration_deg_s2: 180.0
   max_reference_delta_deg: 45.0
@@ -56,11 +53,10 @@ robot:
     enabled: true
     start_tolerance_deg: 3.0
     # 中断恢复走廊：按上位机滑条位置计算。J1 在 40%--60% 且 J4<20%
-    # 时，说明已经过 P1 后摆段，直接用位置目标控制回到 P3，不再后摆。
+    # 时，说明已经过 P1 后摆段，以小步连续跟随到 P3，不再后摆。
     # 恢复判定只使用这两个条件；其他关节不参与判定。
     resume_j1_percent_range: [40.0, 60.0]
     resume_j4_max_percent: 20.0
-    resume_duration_s: 3.0
     waypoint_tolerance_deg: 3.0
     frequency_hz: 30
     max_command_step_deg: 1.0

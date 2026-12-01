@@ -73,14 +73,6 @@ class D3RightArmController(BaseRobotController):
         self._max_feedback_error_rad = math.radians(
             float(self.cfg.get("max_feedback_error_deg", legacy_step_deg))
         )
-        self._max_position_target_error_rad = math.radians(
-            float(
-                self.cfg.get(
-                    "max_position_target_error_deg",
-                    self.cfg.get("max_feedback_error_deg", legacy_step_deg),
-                )
-            )
-        )
         if (
             not math.isfinite(self._max_command_step_rad)
             or self._max_command_step_rad <= 0
@@ -91,11 +83,6 @@ class D3RightArmController(BaseRobotController):
             or self._max_feedback_error_rad <= 0
         ):
             raise ValueError("max_feedback_error_deg must be finite and positive")
-        if (
-            not math.isfinite(self._max_position_target_error_rad)
-            or self._max_position_target_error_rad <= 0
-        ):
-            raise ValueError("max_position_target_error_deg must be finite and positive")
         self._max_velocity_rad_s = np.deg2rad(
             _positive_vector7(self.cfg.get("max_velocity_deg_s", 5.0), "max_velocity_deg_s")
         )
@@ -237,11 +224,6 @@ class D3RightArmController(BaseRobotController):
         self._startup_trajectory_resume_j4_max_percent = float(
             startup_trajectory.get("resume_j4_max_percent", 20.0)
         )
-        self._startup_trajectory_resume_duration_s = float(
-            startup_trajectory.get(
-                "resume_duration_s", self.cfg.get("minimum_move_duration_s", 3.0)
-            )
-        )
         self._startup_trajectory_max_step_rad = math.radians(
             float(startup_trajectory.get("max_command_step_deg", 1.0))
         )
@@ -268,9 +250,6 @@ class D3RightArmController(BaseRobotController):
             or self._startup_trajectory_start_tolerance_rad <= 0
             or not math.isfinite(self._startup_trajectory_resume_j4_max_percent)
             or not 0.0 <= self._startup_trajectory_resume_j4_max_percent <= 100.0
-            or not math.isfinite(self._startup_trajectory_resume_duration_s)
-            or self._startup_trajectory_resume_duration_s
-            < float(self.cfg.get("minimum_move_duration_s", 3.0))
             or not math.isfinite(self._startup_trajectory_max_step_rad)
             or self._startup_trajectory_max_step_rad <= 0
         ):
@@ -354,7 +333,6 @@ class D3RightArmController(BaseRobotController):
 
         safety = RightArmSafetyConfig(
             max_joint_step_rad=self._max_feedback_error_rad,
-            max_position_target_error_rad=self._max_position_target_error_rad,
             minimum_move_duration_s=float(self.cfg.get("minimum_move_duration_s", 3.0)),
             tracking_enabled=True,
             stale_command_timeout_s=float(self.cfg.get("stale_command_timeout_ms", 250)) / 1000.0,
@@ -652,20 +630,24 @@ class D3RightArmController(BaseRobotController):
             and j4_percent < self._startup_trajectory_resume_j4_max_percent
         )
         if in_resume_corridor:
-            # After an interrupted run the arm may already be close to the
-            # ready corridor. A vendor point-to-point command is preferable
-            # to replaying P0->P2, which would deliberately swing rearward.
-            self._adapter.validate_workspace_target(final_target.tolist())
+            # Do not issue one large point-to-point command: the operator may
+            # have interrupted while a non-gating joint was still displaced.
+            # Reuse the bounded tracking stream so every command is a small
+            # increment, while still avoiding P0->P2 and its rearward sweep.
             print(
                 f"[D3] 当前姿态在恢复走廊内（J1={j1_percent:.1f}%，"
-                f"J4={j4_percent:.1f}%），跳过初始化路径并使用位置目标控制到 {final_name}"
+                f"J4={j4_percent:.1f}%），跳过初始化路径并小步跟随到 {final_name}"
             )
-            self._adapter.move_joint(
-                final_target.tolist(), duration_s=self._startup_trajectory_resume_duration_s
+            self._stream_to_startup_target(
+                final_target,
+                label=f"resume_{final_name}",
+                frequency_hz=self._startup_trajectory_frequency_hz,
+                timeout_s=self._startup_trajectory_timeout_s,
+                tolerance_rad=self._startup_trajectory_tolerance_rad,
+                max_step_rad=self._startup_trajectory_max_step_rad,
+                max_velocity_rad_s=self._startup_trajectory_max_velocity_rad_s,
+                max_acceleration_rad_s2=self._startup_trajectory_max_acceleration_rad_s2,
             )
-            self._latest_command = final_target.copy()
-            self._latest_velocity.fill(0.0)
-            self._last_command_time = None
             self._adapter.disarm_motion("startup_trajectory_resume_completed")
             print("[D3] 已回到初始化终点，等待红键捕获遥操作参考姿态")
             return
