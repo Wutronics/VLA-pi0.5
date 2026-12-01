@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from teleoperator.read_exo import decode_buttons, red_button_pressed
+from teleoperator.read_exo import ButtonEdgeLatch, decode_buttons, red_button_pressed
 
 
 class ExoButtonMappingTest(unittest.TestCase):
@@ -16,6 +16,25 @@ class ExoButtonMappingTest(unittest.TestCase):
         self.assertTrue(red_button_pressed(0b1101, 0b1111, red_mask))
         self.assertTrue(red_button_pressed(0b1111, 0b1101, red_mask))
         self.assertFalse(red_button_pressed(0b1111, 0b1111, red_mask))
+
+    def test_short_press_is_latched_until_recorder_consumes_it(self) -> None:
+        latch = ButtonEdgeLatch()
+        latch.update(0b1111, 0b1111)
+        latch.update(0b1111, 0b1101)  # right B1 pressed
+        latch.update(0b1111, 0b1111)  # released before the recorder tick
+
+        first_events = latch.consume()
+        self.assertEqual(int(first_events[5]), 1)
+        self.assertEqual(int(latch.consume()[5]), 0)
+
+    def test_held_button_generates_only_one_press_event(self) -> None:
+        latch = ButtonEdgeLatch()
+        latch.update(0b1111, 0b1111)
+        latch.update(0b1101, 0b1111)
+        latch.update(0b1101, 0b1111)
+
+        self.assertEqual(int(latch.consume()[1]), 1)
+        self.assertEqual(int(latch.consume()[1]), 0)
 
 
 if __name__ == "__main__":

@@ -40,6 +40,8 @@ scripts/collect/run_d3_right_dashboard.sh \
 5. 完成动作后再按任一手的蓝键保存当前 episode，程序保持遥操作；按任一手的红键则保存当前 episode（如有）并退出遥操作。
 6. 全部结束后按 `Ctrl+C`。程序会完成当前 episode 的保存并 finalize 数据集。
 
+红键与蓝键在外骨骼遥测回调中按“按下沿”锁存：即使按压时间短于主循环的一个周期，也会被消费一次，不会因为短按漏掉。按住不放不会反复切换状态；必须先松开再按下一次。
+
 数据集会写入 `data/datasets_v3/d3_right_<时间戳>/`。每条合格 episode 应同时包含 `observation.images.first_person`、`observation.images.right_wrist`、8 维 `observation.state` 与 8 维 `action`。
 
 ## 首次受控验收

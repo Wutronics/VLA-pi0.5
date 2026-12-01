@@ -22,6 +22,7 @@ except ImportError:  # direct execution through teleoperator/main.py
     from serial_port import check_serial_access, select_serial_port
 import yaml
 import time
+from threading import Lock
 # ===== 符号转换：外骨骼 → 机器人 =====
 # 外骨骼左臂正方向: 前伸(-) 外展(-) 外旋(+) 肘展开(-) 小臂外旋(-)  腕关节屈(-)  腕关节外展(-)
 # 外骨骼右臂正方向: 前伸(+) 外展(+) 外旋(-) 肘展开(-) 小臂外旋(+)  腕关节屈(-)  腕关节外展(+)
@@ -67,6 +68,24 @@ def red_button_pressed(left_mask: int, right_mask: int, red_mask: int) -> bool:
     return (left_mask & red_mask) == 0 or (right_mask & red_mask) == 0
 
 
+class ButtonEdgeLatch:
+    """Latch active-low button press edges between slower recorder ticks."""
+
+    def __init__(self) -> None:
+        self._previous = np.zeros(8, dtype=np.int64)
+        self._pending = np.zeros(8, dtype=np.int64)
+
+    def update(self, left_mask: int, right_mask: int) -> None:
+        current = decode_buttons(left_mask, right_mask)
+        self._pending = np.maximum(self._pending, (current == 1) & (self._previous == 0))
+        self._previous = current
+
+    def consume(self) -> np.ndarray:
+        events = self._pending.copy()
+        self._pending.fill(0)
+        return events
+
+
 class ExoReader:
 
     def __init__(self, exo_cfg: dict):
@@ -100,6 +119,8 @@ class ExoReader:
 
         self._client = None
         self._latest = None
+        self._telemetry_lock = Lock()
+        self._button_edges = ButtonEdgeLatch()
 
 
     def open(self):
@@ -107,7 +128,11 @@ class ExoReader:
         self._client = QnbotClient(port=self.port, baudrate=self.baudrate)
 
         def _cb(snap: TelemetrySnapshot):
-            self._latest = snap
+            with self._telemetry_lock:
+                self._latest = snap
+                self._button_edges.update(
+                    int(snap.joystick_left[2]), int(snap.joystick_right[2])
+                )
 
         self._client.register_telemetry_callback(_cb)
         self._client.start()
@@ -115,7 +140,9 @@ class ExoReader:
 
     def read(self) -> dict | None:
         """读取最新一帧外骨骼数据, 返回 None 表示还没数据."""
-        snap = self._latest
+        with self._telemetry_lock:
+            snap = self._latest
+            button_press_event = self._button_edges.consume()
         if snap is None:
             return None
 
@@ -152,6 +179,11 @@ class ExoReader:
             "joystick": joystick,
             "button": button,
             "red_button": red,
+            # Press edges are captured at telemetry rate and consumed once by
+            # the recorder, so short physical button presses cannot be lost
+            # when its control loop runs at a lower frequency.
+            "button_press_event": button_press_event,
+            "red_button_event": bool(button_press_event[1] or button_press_event[5]),
         }
 
     def close(self):

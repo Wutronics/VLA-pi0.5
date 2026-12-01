@@ -503,14 +503,24 @@ class ExoTeleopRecorder:
                 with self._exo_lock:
                     self._latest_exo_data = exo_data
 
-                teleop_btn = exo_data["red_button"]
-                # Either hand can operate its B2 (blue) record toggle.  Red
-                # B1 is already combined by ExoReader in ``red_button``.
-                record_btn = bool(
-                    exo_data["button"][self.BTN_L_BLUE]
-                    or exo_data["button"][self.BTN_R_BLUE]
-                )
-                white_btn = bool(exo_data["button"][self.BTN_L_WHITE])
+                button_events = exo_data.get("button_press_event")
+                if button_events is None:
+                    # Backward-compatible fallback for an older ExoReader.
+                    teleop_btn = bool(exo_data["red_button"])
+                    record_btn = bool(
+                        exo_data["button"][self.BTN_L_BLUE]
+                        or exo_data["button"][self.BTN_R_BLUE]
+                    )
+                    white_btn = bool(exo_data["button"][self.BTN_L_WHITE])
+                else:
+                    # Button press edges are latched at exoskeleton telemetry
+                    # rate, then consumed here exactly once.
+                    teleop_btn = bool(exo_data.get("red_button_event", False))
+                    record_btn = bool(
+                        button_events[self.BTN_L_BLUE]
+                        or button_events[self.BTN_R_BLUE]
+                    )
+                    white_btn = bool(button_events[self.BTN_L_WHITE])
 
 
                 # ========== 白色按钮：归位 ==========
