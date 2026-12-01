@@ -403,7 +403,7 @@ class D3RightArmController(BaseRobotController):
         ))
 
     def capture_gripper_reference(self, joystick: np.ndarray) -> None:
-        """Capture trigger/opening references without commanding the gripper."""
+        """Record the trigger state at teleoperation entry without moving the gripper."""
         if not self._gripper_enabled:
             return
         trigger = self._gripper_trigger_normalized(joystick)
@@ -418,18 +418,24 @@ class D3RightArmController(BaseRobotController):
         print("[D3] 已捕获右夹爪/扳机参考值；夹爪未运动")
 
     def set_gripper_input(self, joystick: np.ndarray) -> None:
-        """Map the right trigger to a bounded relative gripper command."""
+        """Map right-trigger travel directly to a bounded gripper opening.
+
+        A released trigger always maps to ``max_opening_m`` and a fully
+        pressed trigger to ``min_opening_m`` when ``close_on_trigger`` is
+        enabled.  This must not depend on the opening present when teleop was
+        entered: otherwise entering while the gripper is closed makes a
+        released trigger keep commanding it closed.
+        """
         if not self._gripper_enabled:
             return
         if self._gripper_reference_input is None or self._gripper_reference_m is None:
             self.capture_gripper_reference(joystick)
             return
         trigger = self._gripper_trigger_normalized(joystick)
-        delta = (trigger - self._gripper_reference_input) * self._gripper_max_delta_m
-        if self._gripper_close_on_trigger:
-            delta = -delta
+        close_fraction = trigger if self._gripper_close_on_trigger else 1.0 - trigger
         target_m = float(np.clip(
-            self._gripper_reference_m + delta,
+            self._gripper_max_m
+            - close_fraction * (self._gripper_max_m - self._gripper_min_m),
             self._gripper_min_m,
             self._gripper_max_m,
         ))

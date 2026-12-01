@@ -159,7 +159,7 @@ class D3ExoskeletonMappingTest(unittest.TestCase):
             places=6,
         )
 
-    def test_dry_run_gripper_records_eight_dimensional_state_and_action(self) -> None:
+    def test_dry_run_gripper_maps_pressed_closed_and_released_open(self) -> None:
         config = _config()
         config["gripper"] = {
             "enabled": True,
@@ -178,7 +178,27 @@ class D3ExoskeletonMappingTest(unittest.TestCase):
         self.assertEqual(controller.get_joint_state().shape, (8,))
         action = controller.action_for_dataset(np.zeros(14, dtype=np.float32))
         self.assertEqual(action.shape, (8,))
-        self.assertAlmostEqual(float(action[-1]), 0.017, places=6)
+        self.assertAlmostEqual(float(action[-1]), 0.0, places=6)
+
+    def test_dry_run_gripper_releases_open_even_if_teleop_began_closed(self) -> None:
+        config = _config()
+        config["gripper"] = {
+            "enabled": True,
+            "input_min": 512,
+            "input_max": 3584,
+            "min_opening_m": 0.0,
+            "max_opening_m": 0.077,
+            "max_delta_m": 0.060,
+            "force_n": 3.0,
+        }
+        controller = D3RightArmController(config)
+        controller._latest_gripper_command_m = 0.0
+        controller.open()
+        controller.capture_gripper_reference(np.array([0, 0, 0, 0, 0, 3584]))
+        controller.set_gripper_input(np.array([0, 0, 0, 0, 0, 512]))
+
+        action = controller.action_for_dataset(np.zeros(14, dtype=np.float32))
+        self.assertAlmostEqual(float(action[-1]), 0.077, places=6)
 
     def test_dry_run_startup_pose_sets_forward_ready_state_without_hardware(self) -> None:
         config = _config()

@@ -73,9 +73,9 @@ robot:
       - name: P3_ready
         joint_rad: [0.010132, 0.000690, -0.000407, -1.539902, -0.000038, 0.000038, -0.000023]
 
-  # Right-hand CAN gripper.  Trigger values were observed at 512--514 at rest;
-  # 512--3584 is the Qnbot analogue-trigger calibration range.  The reference
-  # is captured on teleoperation entry, so entry itself never moves the gripper.
+  # Right-hand CAN gripper. Trigger 512 (released) maps to fully open and
+  # 3584 (fully pressed) maps to closed; teleoperation entry itself does not
+  # move the gripper.
   gripper:
     enabled: true
     joystick_index: 5
