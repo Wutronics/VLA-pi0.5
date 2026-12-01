@@ -67,6 +67,13 @@ class _RecoverableRejectingAdapter:
         return tuple(target)
 
 
+class _ScalingAdapter:
+    """Model a safety governor that transmits half of the planned increment."""
+
+    def track_joint(self, target: list[float]):
+        return tuple(value * 0.5 for value in target)
+
+
 def _config() -> dict:
     return {
         "dry_run": True,
@@ -213,6 +220,21 @@ class D3ExoskeletonMappingTest(unittest.TestCase):
         self.assertEqual(len(adapter.calls), 2)
         np.testing.assert_allclose(adapter.calls[-1], np.zeros(7), atol=1e-9)
         self.assertTrue(controller._recoverable_target_hold)
+
+    def test_planner_velocity_reconciles_to_governed_target(self) -> None:
+        controller = D3RightArmController(_config())
+        controller.open()
+        controller.align_for_teleop([0.0] * 7, [0.0] * 7, 2.0, 10)
+        controller._adapter = _ScalingAdapter()  # type: ignore[assignment]
+
+        # Mapping gain is 0.5 and the adapter transmits another 0.5, so a
+        # 0.4-rad exoskeleton delta becomes a 0.1-rad sent increment at 10 Hz.
+        controller.set_joint_target(
+            [0.0] * 7, [0.0, 0.4] + [0.0] * 5, 0.1, 10
+        )
+
+        self.assertAlmostEqual(controller._latest_command[0], 0.1, places=6)
+        self.assertAlmostEqual(controller._latest_velocity[0], 1.0, places=6)
 
     def test_dry_run_gripper_maps_pressed_closed_and_released_open(self) -> None:
         config = _config()

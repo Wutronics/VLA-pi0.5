@@ -86,8 +86,11 @@ class D3RightArmController(BaseRobotController):
         self._max_command_step_rad = math.radians(
             float(self.cfg.get("max_command_step_deg", legacy_step_deg))
         )
-        self._max_feedback_error_rad = math.radians(
-            float(self.cfg.get("max_feedback_error_deg", legacy_step_deg))
+        self._max_feedback_error_rad = np.deg2rad(
+            _positive_vector7(
+                self.cfg.get("max_feedback_error_deg", legacy_step_deg),
+                "max_feedback_error_deg",
+            )
         )
         if (
             not math.isfinite(self._max_command_step_rad)
@@ -95,10 +98,23 @@ class D3RightArmController(BaseRobotController):
         ):
             raise ValueError("max_command_step_deg must be finite and positive")
         if (
-            not math.isfinite(self._max_feedback_error_rad)
-            or self._max_feedback_error_rad <= 0
+            not np.isfinite(self._max_feedback_error_rad).all()
+            or (self._max_feedback_error_rad <= 0).any()
         ):
             raise ValueError("max_feedback_error_deg must be finite and positive")
+        configured_soft_lead = self.cfg.get("feedback_lead_soft_deg")
+        if configured_soft_lead is None:
+            self._feedback_lead_soft_rad = self._max_feedback_error_rad * 0.65
+        else:
+            self._feedback_lead_soft_rad = np.deg2rad(
+                _positive_vector7(
+                    configured_soft_lead, "feedback_lead_soft_deg"
+                )
+            )
+        if (self._feedback_lead_soft_rad >= self._max_feedback_error_rad).any():
+            raise ValueError(
+                "feedback_lead_soft_deg must be smaller than max_feedback_error_deg"
+            )
         self._max_velocity_rad_s = np.deg2rad(
             _positive_vector7(self.cfg.get("max_velocity_deg_s", 5.0), "max_velocity_deg_s")
         )
@@ -294,6 +310,9 @@ class D3RightArmController(BaseRobotController):
         self._dry_state = np.zeros(7, dtype=np.float64)
         self._latest_velocity = np.zeros(7, dtype=np.float64)
         self._last_command_time: float | None = None
+        self._last_limit_dt_s = 1.0 / float(
+            self.cfg.get("stream_frequency_hz", 10.0)
+        )
         self._last_rate_limit_report = 0.0
         self._last_soft_limit_report = 0.0
         self._last_recoverable_rejection_report = 0.0
@@ -376,7 +395,8 @@ class D3RightArmController(BaseRobotController):
             raise SafetyViolation(f"controller address environment variable {address_env} is unset")
 
         safety = RightArmSafetyConfig(
-            max_joint_step_rad=self._max_feedback_error_rad,
+            max_joint_step_rad=tuple(self._max_feedback_error_rad.tolist()),
+            soft_joint_step_rad=tuple(self._feedback_lead_soft_rad.tolist()),
             minimum_move_duration_s=float(self.cfg.get("minimum_move_duration_s", 3.0)),
             tracking_enabled=True,
             stale_command_timeout_s=float(self.cfg.get("stale_command_timeout_ms", 250)) / 1000.0,
@@ -564,6 +584,7 @@ class D3RightArmController(BaseRobotController):
             )
         else:
             dt_s = min(max(now - self._last_command_time, 0.001), 0.25)
+        self._last_limit_dt_s = dt_s
 
         error = requested - self._latest_command
         velocity_limit = self._max_velocity_rad_s if max_velocity_rad_s is None else max_velocity_rad_s
@@ -773,6 +794,7 @@ class D3RightArmController(BaseRobotController):
                 raise SafetyViolation("soft-limited D3 target is outside configured hard limits")
 
         delta = requested - self._latest_command
+        previous_command = self._latest_command.copy()
         previous_velocity = self._latest_velocity.copy()
         previous_command_time = self._last_command_time
         target = self._limit_target(requested, time.monotonic())
@@ -791,6 +813,13 @@ class D3RightArmController(BaseRobotController):
                 target = np.asarray(
                     self._adapter.track_joint(target.tolist()), dtype=np.float64
                 )
+                # Reconcile the planner state to the increment that actually
+                # reached the controller.  The safety governor can reduce an
+                # increment near the feedback-lead boundary; retaining the
+                # original planned velocity causes accelerate/clamp cycles.
+                self._latest_velocity = (
+                    target - previous_command
+                ) / max(self._last_limit_dt_s, 0.001)
                 self._recoverable_target_hold = False
             except RecoverableTargetViolation as exc:
                 # A workspace request can be corrected by the operator.  Hold

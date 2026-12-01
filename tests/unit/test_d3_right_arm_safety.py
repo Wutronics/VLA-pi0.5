@@ -205,6 +205,54 @@ class D3RightArmSafetyAdapterTest(unittest.TestCase):
         ]
         self.assertEqual(track_calls[-1], ([0.05] + [0.0] * 6, -1.0))
 
+    def test_tracking_uses_per_joint_feedback_windows(self) -> None:
+        hard = (0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35)
+        adapter = D3RightArmSafetyAdapter(
+            self.client,
+            RightArmSafetyConfig(
+                tracking_enabled=True,
+                global_task_stop_verified=True,
+                max_joint_step_rad=hard,
+            ),
+        )
+        adapter.arm_motion()
+
+        sent = adapter.track_joint([0.5] * 7)
+
+        for actual, expected in zip(sent, hard):
+            self.assertAlmostEqual(actual, expected)
+
+    def test_tracking_soft_governor_reduces_increment_before_hard_window(self) -> None:
+        adapter = D3RightArmSafetyAdapter(
+            self.client,
+            RightArmSafetyConfig(
+                tracking_enabled=True,
+                global_task_stop_verified=True,
+                max_joint_step_rad=0.20,
+                soft_joint_step_rad=0.10,
+            ),
+        )
+        adapter.arm_motion()
+        first = adapter.track_joint([0.08] + [0.0] * 6)
+        second = adapter.track_joint([0.16] + [0.0] * 6)
+        third = adapter.track_joint([0.24] + [0.0] * 6)
+
+        self.assertAlmostEqual(first[0], 0.08)
+        self.assertAlmostEqual(second[0], 0.16)
+        # Previous lead is 0.16: the next 0.08 increment is scaled by 0.4.
+        self.assertAlmostEqual(third[0], 0.192)
+        self.assertLess(third[0], 0.20)
+
+    def test_soft_feedback_window_must_be_inside_hard_window(self) -> None:
+        with self.assertRaisesRegex(ValueError, "soft_joint_step_rad"):
+            D3RightArmSafetyAdapter(
+                self.client,
+                RightArmSafetyConfig(
+                    max_joint_step_rad=0.10,
+                    soft_joint_step_rad=0.10,
+                ),
+            )
+
     def test_workspace_guard_rejects_rear_wrist_target_before_tracking(self) -> None:
         adapter = D3RightArmSafetyAdapter(
             self.client,

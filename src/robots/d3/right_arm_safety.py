@@ -60,7 +60,11 @@ class RecoverableTargetViolation(SafetyViolation):
 class RightArmSafetyConfig:
     """Conservative limits for the initial right-arm software baseline."""
 
-    max_joint_step_rad: float = math.radians(2.0)
+    max_joint_step_rad: float | tuple[float, ...] = math.radians(2.0)
+    # Optional inner feedback-lead boundary.  Once a sent target leads the
+    # measured joint farther than this value, new target increments are
+    # progressively reduced before reaching ``max_joint_step_rad``.
+    soft_joint_step_rad: float | tuple[float, ...] | None = None
     minimum_move_duration_s: float = 3.0
     require_servo_enabled: bool = True
     require_position_mode: bool = True
@@ -118,6 +122,18 @@ def _within_limits(values: Iterable[float], limits: tuple[tuple[float, float], .
     return all(low <= value <= high for value, (low, high) in zip(values, limits))
 
 
+def _positive_joint_window(
+    value: float | tuple[float, ...], label: str
+) -> tuple[float, ...]:
+    if isinstance(value, (int, float)):
+        window = (float(value),) * 7
+    else:
+        window = _finite_vector(value, label)
+    if any(not math.isfinite(item) or item <= 0.0 for item in window):
+        raise ValueError(f"{label} must contain finite positive values")
+    return window
+
+
 class D3RightArmSafetyAdapter:
     """Explicitly armed, right-arm-only command boundary for a D3 controller.
 
@@ -131,6 +147,23 @@ class D3RightArmSafetyAdapter:
     def __init__(self, client: D3Client, config: RightArmSafetyConfig | None = None):
         self._client = client
         self._config = config or RightArmSafetyConfig()
+        self._max_joint_step_rad = _positive_joint_window(
+            self._config.max_joint_step_rad, "max_joint_step_rad"
+        )
+        self._soft_joint_step_rad: tuple[float, ...] | None = None
+        if self._config.soft_joint_step_rad is not None:
+            self._soft_joint_step_rad = _positive_joint_window(
+                self._config.soft_joint_step_rad, "soft_joint_step_rad"
+            )
+            if any(
+                soft >= hard
+                for soft, hard in zip(
+                    self._soft_joint_step_rad, self._max_joint_step_rad
+                )
+            ):
+                raise ValueError(
+                    "soft_joint_step_rad must be smaller than max_joint_step_rad"
+                )
         if (
             not math.isfinite(self._config.max_gripper_force_n)
             or self._config.max_gripper_force_n <= 0
@@ -140,6 +173,7 @@ class D3RightArmSafetyAdapter:
         self._tracking_active = False
         self._last_tracking_command_monotonic: float | None = None
         self._last_tracking_status_check_monotonic: float | None = None
+        self._last_tracking_target: tuple[float, ...] | None = None
         self._right_joint_limits: tuple[tuple[float, float], ...] | None = None
         self._closed = False
         self._log_lock = threading.Lock()
@@ -188,6 +222,7 @@ class D3RightArmSafetyAdapter:
             now = time.monotonic()
             hot_path = event in {
                 "right_track_joint_sent",
+                "right_track_joint_feedback_governed",
                 "right_track_joint_feedback_clamped",
             }
             if not hot_path or now - self._log_last_flush_monotonic >= 1.0:
@@ -238,6 +273,7 @@ class D3RightArmSafetyAdapter:
         snapshot = self.read_snapshot()
         self._right_joint_limits = snapshot.right_joint_limits_rad
         self._last_tracking_status_check_monotonic = time.monotonic()
+        self._last_tracking_target = snapshot.right_joint_position_rad
         self._motion_armed = True
         self._log("motion_armed", right_joint_position_rad=snapshot.right_joint_position_rad)
         return snapshot
@@ -247,6 +283,7 @@ class D3RightArmSafetyAdapter:
         self._tracking_active = False
         self._last_tracking_command_monotonic = None
         self._last_tracking_status_check_monotonic = None
+        self._last_tracking_target = None
         self._log("motion_disarmed", reason=reason)
 
     def _validate_target(self, target_rad: Iterable[float], snapshot: RightArmSnapshot) -> tuple[float, ...]:
@@ -257,13 +294,17 @@ class D3RightArmSafetyAdapter:
             abs(target_value - current_value)
             for target_value, current_value in zip(target, snapshot.right_joint_position_rad)
         )
-        largest_step = max(step_errors)
-        if largest_step > self._config.max_joint_step_rad:
-            joint = step_errors.index(largest_step)
+        ratios = tuple(
+            error / tolerance
+            for error, tolerance in zip(step_errors, self._max_joint_step_rad)
+        )
+        largest_ratio = max(ratios)
+        if largest_ratio > 1.0:
+            joint = ratios.index(largest_ratio)
             raise SafetyViolation(
                 "right-arm target exceeds the configured feedback-error limit: "
-                f"J{joint}={math.degrees(largest_step):.3f} deg > "
-                f"{math.degrees(self._config.max_joint_step_rad):.3f} deg."
+                f"J{joint}={math.degrees(step_errors[joint]):.3f} deg > "
+                f"{math.degrees(self._max_joint_step_rad[joint]):.3f} deg."
             )
         return target
 
@@ -385,15 +426,57 @@ class D3RightArmSafetyAdapter:
         )
         largest_step = max(step_errors)
         target = requested_target
-        if largest_step > self._config.max_joint_step_rad:
+        if self._soft_joint_step_rad is not None and self._last_tracking_target is not None:
+            scales: list[float] = []
+            governed: list[float] = []
+            for requested, previous, current, soft, hard in zip(
+                requested_target,
+                self._last_tracking_target,
+                feedback,
+                self._soft_joint_step_rad,
+                self._max_joint_step_rad,
+            ):
+                increment = requested - previous
+                if abs(increment) <= 1e-12:
+                    scale = 1.0
+                else:
+                    direction = 1.0 if increment > 0.0 else -1.0
+                    directional_lead = max(0.0, direction * (previous - current))
+                    if directional_lead <= soft:
+                        scale = 1.0
+                    elif directional_lead >= hard:
+                        scale = 0.0
+                    else:
+                        scale = (hard - directional_lead) / (hard - soft)
+                scales.append(scale)
+                governed.append(previous + increment * scale)
+            target = tuple(governed)
+            if min(scales) < 1.0 - 1e-9:
+                self._log(
+                    "right_track_joint_feedback_governed",
+                    requested_target_rad=requested_target,
+                    governed_target_rad=target,
+                    feedback_rad=feedback,
+                    scale=scales,
+                )
+
+        governed_errors = tuple(
+            abs(target_value - current_value)
+            for target_value, current_value in zip(target, feedback)
+        )
+        if any(
+            error > tolerance
+            for error, tolerance in zip(governed_errors, self._max_joint_step_rad)
+        ):
             # In a continuous stream, a fast operator target can legitimately
             # lead physical feedback.  Saturate that lead instead of dropping
             # the whole control session; malformed and out-of-limit targets
             # are still rejected above.
-            tolerance = self._config.max_joint_step_rad
             target = tuple(
                 current + max(-tolerance, min(tolerance, requested - current))
-                for requested, current in zip(requested_target, feedback)
+                for requested, current, tolerance in zip(
+                    target, feedback, self._max_joint_step_rad
+                )
             )
             self._log(
                 "right_track_joint_feedback_clamped",
@@ -407,6 +490,7 @@ class D3RightArmSafetyAdapter:
             self.disarm_motion("vendor_track_right_joint_rejected")
             raise SafetyViolation(f"vendor track_right_joint returned {result!r}.")
         self._tracking_active = True
+        self._last_tracking_target = target
         self._last_tracking_command_monotonic = time.monotonic()
         self._log(
             "right_track_joint_sent",

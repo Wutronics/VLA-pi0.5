@@ -14,8 +14,11 @@ robot:
 
   # 1:1 快速连续跟随；速度仍明显低于控制器的 180 deg/s 上限。
   max_command_step_deg: 3.0
-  # 目标领先真实反馈超过该窗口时钳制目标，不退出遥操作。
-  max_feedback_error_deg: 10.0
+  # Feedback-lead governor. New increments are progressively reduced between
+  # the soft and hard windows instead of repeatedly hitting one 10° clamp.
+  # Faster distal joints receive a larger time-equivalent lead window.
+  feedback_lead_soft_deg: [6, 6, 6, 8, 9, 12, 12]
+  max_feedback_error_deg: [10, 10, 10, 12, 14, 18, 18]
   # Per-joint limits: the two wrist joints may follow faster while the heavy
   # shoulder/elbow joints remain conservative. All values stay below the
   # controller's configured 180 deg/s joint-speed ceiling.
