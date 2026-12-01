@@ -34,10 +34,10 @@ scripts/collect/run_d3_right_dashboard.sh \
 ## 每条轨迹的操作顺序
 
 1. 确认网页同时出现 `first_person` 和 `right_wrist` 预览，且状态为已连接。
-2. **完全松开右扳机**，按一次外骨骼红键：程序只捕获外骨骼、机器人和夹爪参考值，此动作本身不会使机器人或夹爪运动。
+2. **完全松开右扳机**，按任一手的红键：程序只捕获外骨骼、机器人和夹爪参考值，此动作本身不会使机器人或夹爪运动。
 3. 在空载状态小幅摆动外骨骼；先轻按右扳机，确认夹爪向闭合方向移动。红键可退出遥操作并停止后续指令；实体急停用于紧急情况。
-4. 确认跟随正常后，按蓝键开始录制；控制台会显示创建的数据集目录和 `开始录制 Episode`。
-5. 完成动作后再按蓝键保存当前 episode，程序保持遥操作；按红键则保存当前 episode（如有）并退出遥操作。
+4. 确认跟随正常后，按任一手的蓝键开始录制；控制台会显示创建的数据集目录和 `开始录制 Episode`。
+5. 完成动作后再按任一手的蓝键保存当前 episode，程序保持遥操作；按任一手的红键则保存当前 episode（如有）并退出遥操作。
 6. 全部结束后按 `Ctrl+C`。程序会完成当前 episode 的保存并 finalize 数据集。
 
 数据集会写入 `data/datasets_v3/d3_right_<时间戳>/`。每条合格 episode 应同时包含 `observation.images.first_person`、`observation.images.right_wrist`、8 维 `observation.state` 与 8 维 `action`。

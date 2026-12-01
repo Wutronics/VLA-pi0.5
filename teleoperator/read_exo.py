@@ -7,7 +7,7 @@
   action:    外骨骼→机器人 14维目标关节角
   joystick:  左右摇杆 [L_ax, L_ay, L_tr, R_ax, R_ay, R_tr]
   button:    左右按钮 [L_B0..3, R_B0..3]  (0=按下)
-  red_button: 左手红色按钮是否按下 (bool)
+  red_button: 左或右手红色按钮是否按下 (bool)
 """
 
 import sys
@@ -52,6 +52,19 @@ import time
 # 顺序：左臂7关节[0~6] → 右臂7关节[7~13]
 # 格式 [[joint0_min, joint0_max], [joint1_min, joint1_max], ...]
 # !!!请你根据机器人实际硬件限位修改下面数值!!!
+
+
+def decode_buttons(left_mask: int, right_mask: int) -> np.ndarray:
+    """Return L_B0..L_B3, R_B0..R_B3 with 1 meaning pressed."""
+    return np.array(
+        [1 - ((mask >> bit) & 1) for mask in (left_mask, right_mask) for bit in range(4)],
+        dtype=np.int64,
+    )
+
+
+def red_button_pressed(left_mask: int, right_mask: int, red_mask: int) -> bool:
+    """Accept the same red-button bit on either exoskeleton hand."""
+    return (left_mask & red_mask) == 0 or (right_mask & red_mask) == 0
 
 
 class ExoReader:
@@ -127,14 +140,12 @@ class ExoReader:
         ], dtype=np.float32)
 
         # button (按下=1, 松开=0)
-        btn = []
-        for mask in [snap.joystick_left[2], snap.joystick_right[2]]:
-            for b in range(4):
-                btn.append(1 - ((mask >> b) & 1))
-        button = np.array(btn, dtype=np.int64)
+        left_button_mask = int(snap.joystick_left[2])
+        right_button_mask = int(snap.joystick_right[2])
+        button = decode_buttons(left_button_mask, right_button_mask)
 
-        # red button
-        red = (snap.joystick_left[2] & self.RED_BUTTON) == 0
+        # Red B1 on either hand toggles teleoperation.
+        red = red_button_pressed(left_button_mask, right_button_mask, self.RED_BUTTON)
 
         return {
             "action": action,

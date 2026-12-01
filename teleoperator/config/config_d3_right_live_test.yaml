@@ -106,10 +106,14 @@ robot:
   relative_mapping:
     exo_indices: [0, 1, 2, 3, 4, 5, 6]
     sign: [-1, 1, 1, -1, -1, 1, -1]
-    gain: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    # J1 (code index 0) and J4 (code index 3) have 1.5× sensitivity to
+    # compensate for their smaller exoskeleton travel; other joints remain 1:1.
+    gain: [1.5, 1.0, 1.0, 1.5, 1.0, 1.0, 1.0]
 
 BTN_L_WHITE: 3
 BTN_L_BLUE: 2
+# B2 on the right hand has index 6 in L_B0..L_B3,R_B0..R_B3.
+BTN_R_BLUE: 6
 
 exo:
   port: auto

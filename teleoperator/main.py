@@ -75,6 +75,9 @@ class ExoTeleopRecorder:
 
         self.BTN_L_WHITE = self.config["BTN_L_WHITE"]
         self.BTN_L_BLUE = self.config["BTN_L_BLUE"]
+        self.BTN_R_BLUE = self.config.get("BTN_R_BLUE", self.BTN_L_BLUE + 4)
+        if not 0 <= self.BTN_L_BLUE < 8 or not 0 <= self.BTN_R_BLUE < 8:
+            raise ValueError("blue-button indices must be within the 8-element button array")
 
         self.HOME_LEFT = self.config.get("HOME_LEFT", [0.0] * 7)
         self.HOME_RIGHT = self.config.get("HOME_RIGHT", [0.0] * 7)
@@ -501,7 +504,12 @@ class ExoTeleopRecorder:
                     self._latest_exo_data = exo_data
 
                 teleop_btn = exo_data["red_button"]
-                record_btn = bool(exo_data["button"][self.BTN_L_BLUE])
+                # Either hand can operate its B2 (blue) record toggle.  Red
+                # B1 is already combined by ExoReader in ``red_button``.
+                record_btn = bool(
+                    exo_data["button"][self.BTN_L_BLUE]
+                    or exo_data["button"][self.BTN_R_BLUE]
+                )
                 white_btn = bool(exo_data["button"][self.BTN_L_WHITE])
 
 
