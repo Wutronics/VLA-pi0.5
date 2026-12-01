@@ -179,6 +179,14 @@ class ExoReader:
             "joystick": joystick,
             "button": button,
             "red_button": red,
+            # Keep the wearable's source time and raw IMU payload available
+            # for Cartesian calibration.  The vendor SDK does not document a
+            # quaternion component order here, so these values are
+            # deliberately named ``*_raw`` and are not used for control.
+            "source_timestamp_s": float(snap.timestamp),
+            "telemetry_format_version": int(snap.format_version),
+            "torso_quat_raw": np.asarray(snap.torso_quat, dtype=np.float32),
+            "extra_quat_raw": np.asarray(snap.extra_quat, dtype=np.float32),
             # Press edges are captured at telemetry rate and consumed once by
             # the recorder, so short physical button presses cannot be lost
             # when its control loop runs at a lower frequency.

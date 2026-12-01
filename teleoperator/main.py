@@ -395,6 +395,29 @@ class ExoTeleopRecorder:
                 "connected": exo_data is not None,
                 "right_action_rad": right_action,
                 "red_button": bool(exo_data.get("red_button")) if exo_data else False,
+                # Raw calibration signals only.  Quaternion ordering and the
+                # physical location of the optional extra IMU must be
+                # identified before either signal can enter a control path.
+                "source_timestamp_s": (
+                    float(exo_data["source_timestamp_s"])
+                    if exo_data and exo_data.get("source_timestamp_s") is not None
+                    else None
+                ),
+                "telemetry_format_version": (
+                    int(exo_data.get("telemetry_format_version", 1))
+                    if exo_data
+                    else None
+                ),
+                "torso_quat_raw": (
+                    np.asarray(exo_data.get("torso_quat_raw", []), dtype=np.float64).tolist()
+                    if exo_data
+                    else []
+                ),
+                "extra_quat_raw": (
+                    np.asarray(exo_data.get("extra_quat_raw", []), dtype=np.float64).tolist()
+                    if exo_data
+                    else []
+                ),
             },
             "robot": self._robot_telemetry(),
             "cameras": cameras,
