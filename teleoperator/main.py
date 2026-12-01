@@ -488,6 +488,8 @@ class ExoTeleopRecorder:
         self._print_banner()
         features = self._build_features()
         self._publish_dashboard(None, time.perf_counter(), force=True)
+        stream_period_s = 1.0 / self.STREAM_FREQ
+        next_stream_deadline = time.perf_counter()
 
         try:
             while True:
@@ -661,7 +663,19 @@ class ExoTeleopRecorder:
                     v,w = self.joystick_to_vel(joystick[0], joystick[1])
                     self.robot_ctrl.set_speed(v, w)
                 self._publish_dashboard(exo_data, now)
-                time.sleep(1.0 / self.STREAM_FREQ)
+
+                # Keep an absolute deadline.  Sleeping for one full period
+                # after doing FK, safety checks, logging and dashboard work
+                # made a configured 30 Hz loop run at only ~24 Hz.  Absolute
+                # scheduling accounts for work already performed and skips
+                # missed deadlines instead of accumulating additional lag.
+                next_stream_deadline += stream_period_s
+                sleep_s = next_stream_deadline - time.perf_counter()
+                if sleep_s > 0.0:
+                    time.sleep(sleep_s)
+                else:
+                    missed = int((-sleep_s) // stream_period_s) + 1
+                    next_stream_deadline += missed * stream_period_s
 
         except KeyboardInterrupt:
             print("\n\n[用户中断，准备退出]")

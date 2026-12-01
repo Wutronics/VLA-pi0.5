@@ -26,7 +26,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.robots.d3 import D3RightArmSafetyAdapter, RightArmSafetyConfig, SafetyViolation
+from src.robots.d3 import (
+    D3RightArmSafetyAdapter,
+    RecoverableTargetViolation,
+    RightArmSafetyConfig,
+    SafetyViolation,
+)
 
 
 def _vector7(values: Iterable[float], label: str) -> np.ndarray:
@@ -46,6 +51,17 @@ def _positive_vector7(value: float | Iterable[float], label: str) -> np.ndarray:
         vector = _vector7(value, label)
     if not np.isfinite(vector).all() or (vector <= 0).any():
         raise ValueError(f"{label} values must be finite and positive")
+    return vector
+
+
+def _nonnegative_vector7(value: float | Iterable[float], label: str) -> np.ndarray:
+    """Accept one non-negative scalar or seven non-negative values."""
+    if np.isscalar(value):
+        vector = np.full(7, float(value), dtype=np.float64)
+    else:
+        vector = _vector7(value, label)
+    if not np.isfinite(vector).all() or (vector < 0).any():
+        raise ValueError(f"{label} values must be finite and non-negative")
     return vector
 
 
@@ -111,6 +127,13 @@ class D3RightArmController(BaseRobotController):
 
         configured_limits = self.cfg.get("joint_limits_rad")
         self._joint_limits: np.ndarray | None = None
+        self._soft_joint_limits: np.ndarray | None = None
+        self._soft_limit_margin_rad = np.deg2rad(
+            _nonnegative_vector7(
+                self.cfg.get("soft_limit_margin_deg", 0.0),
+                "soft_limit_margin_deg",
+            )
+        )
         if configured_limits is not None:
             limits = np.asarray(configured_limits, dtype=np.float64)
             if limits.shape != (7, 2) or not np.isfinite(limits).all():
@@ -118,6 +141,12 @@ class D3RightArmController(BaseRobotController):
             if (limits[:, 0] >= limits[:, 1]).any():
                 raise ValueError("joint_limits_rad contains an invalid interval")
             self._joint_limits = limits
+            soft_limits = limits.copy()
+            soft_limits[:, 0] += self._soft_limit_margin_rad
+            soft_limits[:, 1] -= self._soft_limit_margin_rad
+            if (soft_limits[:, 0] >= soft_limits[:, 1]).any():
+                raise ValueError("soft_limit_margin_deg collapses a joint interval")
+            self._soft_joint_limits = soft_limits
 
         startup_pose = dict(self.cfg.get("startup_pose", {}))
         self._startup_pose_enabled = bool(startup_pose.get("enabled", False))
@@ -266,6 +295,10 @@ class D3RightArmController(BaseRobotController):
         self._latest_velocity = np.zeros(7, dtype=np.float64)
         self._last_command_time: float | None = None
         self._last_rate_limit_report = 0.0
+        self._last_soft_limit_report = 0.0
+        self._last_recoverable_rejection_report = 0.0
+        self._soft_limit_active_joints: tuple[int, ...] = ()
+        self._recoverable_target_hold = False
 
         gripper = dict(self.cfg.get("gripper", {}))
         self._gripper_enabled = bool(gripper.get("enabled", False))
@@ -408,6 +441,8 @@ class D3RightArmController(BaseRobotController):
         self._latest_command = self._robot_reference.copy()
         self._latest_velocity.fill(0.0)
         self._last_command_time = None
+        self._soft_limit_active_joints = ()
+        self._recoverable_target_hold = False
         self._gripper_reference_input = None
         self._gripper_reference_m = None
         self._last_gripper_command_time = None
@@ -491,7 +526,24 @@ class D3RightArmController(BaseRobotController):
                 -self._max_reference_delta_rad,
                 self._max_reference_delta_rad,
             )
-        return self._robot_reference + mapped_delta
+        requested = self._robot_reference + mapped_delta
+        self._soft_limit_active_joints = ()
+        if self._soft_joint_limits is not None:
+            limited = np.clip(
+                requested,
+                self._soft_joint_limits[:, 0],
+                self._soft_joint_limits[:, 1],
+            )
+            active = np.flatnonzero(np.abs(limited - requested) > 1e-12)
+            self._soft_limit_active_joints = tuple(int(joint) for joint in active)
+            if len(active):
+                now = time.monotonic()
+                if now - self._last_soft_limit_report >= 1.0:
+                    joints = ", ".join(f"J{joint + 1}" for joint in active)
+                    print(f"[D3] 软限位已生效：{joints}；保持在厂商硬限位内")
+                    self._last_soft_limit_report = now
+            requested = limited
+        return requested
 
     def _limit_target(
         self,
@@ -716,9 +768,13 @@ class D3RightArmController(BaseRobotController):
                 (requested < self._joint_limits[:, 0])
                 | (requested > self._joint_limits[:, 1])
             ).any():
-                raise SafetyViolation("mapped D3 target is outside configured joint limits")
+                # This is an internal invariant: operator excursions have
+                # already been projected into the configured soft interval.
+                raise SafetyViolation("soft-limited D3 target is outside configured hard limits")
 
         delta = requested - self._latest_command
+        previous_velocity = self._latest_velocity.copy()
+        previous_command_time = self._last_command_time
         target = self._limit_target(requested, time.monotonic())
         if not np.allclose(target, requested, atol=1e-12):
             now = time.monotonic()
@@ -731,9 +787,26 @@ class D3RightArmController(BaseRobotController):
                 )
                 self._last_rate_limit_report = now
         if self._adapter is not None:
-            target = np.asarray(
-                self._adapter.track_joint(target.tolist()), dtype=np.float64
-            )
+            try:
+                target = np.asarray(
+                    self._adapter.track_joint(target.tolist()), dtype=np.float64
+                )
+                self._recoverable_target_hold = False
+            except RecoverableTargetViolation as exc:
+                # A workspace request can be corrected by the operator.  Hold
+                # the last safe command so the controller watchdog remains
+                # fed, reset the rate limiter, and let the session continue.
+                self._latest_velocity = previous_velocity
+                self._last_command_time = previous_command_time
+                self._adapter.track_joint(self._latest_command.tolist())
+                self._latest_velocity.fill(0.0)
+                self._last_command_time = None
+                self._recoverable_target_hold = True
+                now = time.monotonic()
+                if now - self._last_recoverable_rejection_report >= 1.0:
+                    print(f"[D3] 目标被工作空间保护拒绝，保持最后安全位置：{exc}")
+                    self._last_recoverable_rejection_report = now
+                return
         self._latest_command = target.copy()
 
     def get_joint_state(self) -> np.ndarray:
@@ -771,6 +844,8 @@ class D3RightArmController(BaseRobotController):
             "tracking_reference_captured": (
                 self._exo_reference is not None and self._robot_reference is not None
             ),
+            "soft_limit_active_joints": list(self._soft_limit_active_joints),
+            "recoverable_target_hold": self._recoverable_target_hold,
         }
         if self._gripper_enabled:
             result["gripper_command_m"] = self._latest_gripper_command_m
@@ -805,6 +880,8 @@ class D3RightArmController(BaseRobotController):
         self._robot_reference = None
         self._latest_velocity.fill(0.0)
         self._last_command_time = None
+        self._soft_limit_active_joints = ()
+        self._recoverable_target_hold = False
         self._gripper_reference_input = None
         self._gripper_reference_m = None
         self._last_gripper_command_time = None

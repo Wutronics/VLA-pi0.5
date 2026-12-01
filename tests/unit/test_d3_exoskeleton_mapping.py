@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from src.robots.d3 import RecoverableTargetViolation
 from teleoperator.robot_impl.d3_right_robot import D3RightArmController
 
 
@@ -49,6 +50,21 @@ class _StartupAdapter:
 
     def disarm_motion(self, reason: str) -> None:
         self.disarm_reasons.append(reason)
+
+
+class _RecoverableRejectingAdapter:
+    """Reject one requested target, then accept the controller's safe hold."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[float]] = []
+        self.rejected = False
+
+    def track_joint(self, target: list[float]):
+        self.calls.append(list(target))
+        if not self.rejected and any(abs(value) > 1e-9 for value in target):
+            self.rejected = True
+            raise RecoverableTargetViolation("test workspace boundary")
+        return tuple(target)
 
 
 def _config() -> dict:
@@ -158,6 +174,45 @@ class D3ExoskeletonMappingTest(unittest.TestCase):
             np.radians(5.0),
             places=6,
         )
+
+    def test_operator_excursion_saturates_at_soft_limit_without_raising(self) -> None:
+        config = _config()
+        config["joint_limits_rad"] = [[-1.0, 1.0]] * 7
+        config["soft_limit_margin_deg"] = 5.0
+        config["relative_mapping"]["exo_indices"] = list(range(7))
+        config["relative_mapping"]["sign"] = [1] * 7
+        config["relative_mapping"]["gain"] = [1.0] * 7
+        controller = D3RightArmController(config)
+        controller.open()
+        controller.align_for_teleop([0.0] * 7, [0.0] * 7, 2.0, 10)
+
+        controller.set_joint_target([0.0] * 7, [2.0] + [0.0] * 6, 0.1, 10)
+
+        expected = 1.0 - np.radians(5.0)
+        self.assertAlmostEqual(
+            float(controller.action_for_dataset(np.zeros(14))[0]), expected, places=6
+        )
+        self.assertEqual(controller._soft_limit_active_joints, (0,))
+
+    def test_recoverable_workspace_rejection_holds_last_safe_command(self) -> None:
+        config = _config()
+        config["relative_mapping"]["exo_indices"] = list(range(7))
+        config["relative_mapping"]["sign"] = [1] * 7
+        config["relative_mapping"]["gain"] = [1.0] * 7
+        controller = D3RightArmController(config)
+        controller.open()
+        controller.align_for_teleop([0.0] * 7, [0.0] * 7, 2.0, 10)
+        adapter = _RecoverableRejectingAdapter()
+        controller._adapter = adapter  # type: ignore[assignment]
+
+        controller.set_joint_target([0.0] * 7, [0.2] + [0.0] * 6, 0.1, 10)
+
+        np.testing.assert_allclose(
+            controller.action_for_dataset(np.zeros(14)), np.zeros(7), atol=1e-9
+        )
+        self.assertEqual(len(adapter.calls), 2)
+        np.testing.assert_allclose(adapter.calls[-1], np.zeros(7), atol=1e-9)
+        self.assertTrue(controller._recoverable_target_hold)
 
     def test_dry_run_gripper_maps_pressed_closed_and_released_open(self) -> None:
         config = _config()

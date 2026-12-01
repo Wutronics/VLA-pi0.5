@@ -14,8 +14,9 @@ from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
+import threading
 import time
-from typing import Any, Iterable, Protocol
+from typing import Any, Iterable, Protocol, TextIO
 
 
 class D3Client(Protocol):
@@ -45,6 +46,14 @@ class D3Client(Protocol):
 
 class SafetyViolation(RuntimeError):
     """Raised before an unsafe or unauthorised vendor command is sent."""
+
+
+class RecoverableTargetViolation(SafetyViolation):
+    """A valid operator target that must be held at the last safe command.
+
+    Unlike a controller-state or data-integrity failure, this condition can be
+    cleared by moving the teleoperator back into the permitted workspace.
+    """
 
 
 @dataclass(frozen=True)
@@ -133,6 +142,9 @@ class D3RightArmSafetyAdapter:
         self._last_tracking_status_check_monotonic: float | None = None
         self._right_joint_limits: tuple[tuple[float, float], ...] | None = None
         self._closed = False
+        self._log_lock = threading.Lock()
+        self._log_stream: TextIO | None = None
+        self._log_last_flush_monotonic = time.monotonic()
 
     @classmethod
     def from_carm(
@@ -161,9 +173,26 @@ class D3RightArmSafetyAdapter:
             "event": event,
             **payload,
         }
-        self._config.log_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._config.log_path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+        # Tracking can produce tens of thousands of records.  Reopening and
+        # closing the file for every command adds avoidable jitter to the
+        # control loop, so keep one buffered stream and flush hot-path
+        # records at most once per second.  Non-tracking events are flushed
+        # immediately because they are sparse and operationally important.
+        with self._log_lock:
+            if self._log_stream is None:
+                self._config.log_path.parent.mkdir(parents=True, exist_ok=True)
+                self._log_stream = self._config.log_path.open(
+                    "a", encoding="utf-8", buffering=64 * 1024
+                )
+            self._log_stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+            now = time.monotonic()
+            hot_path = event in {
+                "right_track_joint_sent",
+                "right_track_joint_feedback_clamped",
+            }
+            if not hot_path or now - self._log_last_flush_monotonic >= 1.0:
+                self._log_stream.flush()
+                self._log_last_flush_monotonic = now
 
     def read_snapshot(self) -> RightArmSnapshot:
         """Read feedback for diagnostics; this method never sends a command.
@@ -277,7 +306,7 @@ class D3RightArmSafetyAdapter:
                 flange_xyz_m=[float(value) for value in pose[:3]],
                 min_flange_x_m=min_x,
             )
-            raise SafetyViolation(
+            raise RecoverableTargetViolation(
                 "right-arm target would place the wrist flange behind the configured "
                 f"torso safety plane: x={flange_x:.4f} m < {min_x:.4f} m."
             )
@@ -468,6 +497,10 @@ class D3RightArmSafetyAdapter:
         self._client.disconnect()
         self._closed = True
         self._log("disconnected")
+        with self._log_lock:
+            if self._log_stream is not None:
+                self._log_stream.close()
+                self._log_stream = None
 
     def __enter__(self) -> "D3RightArmSafetyAdapter":
         return self

@@ -2,8 +2,14 @@
 
 from .right_arm_safety import (
     D3RightArmSafetyAdapter,
+    RecoverableTargetViolation,
     RightArmSafetyConfig,
     SafetyViolation,
 )
 
-__all__ = ["D3RightArmSafetyAdapter", "RightArmSafetyConfig", "SafetyViolation"]
+__all__ = [
+    "D3RightArmSafetyAdapter",
+    "RecoverableTargetViolation",
+    "RightArmSafetyConfig",
+    "SafetyViolation",
+]
