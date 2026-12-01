@@ -83,6 +83,8 @@ robot:
     input_max: 3584
     min_opening_m: 0.0
     max_opening_m: 0.077
+    # The controller reports a fully open 77 mm gripper as about 0.0770004 m.
+    feedback_tolerance_m: 0.0001
     max_delta_m: 0.060
     # The delivered SDK defines tau as N for this linear gripper. The 15 N
     # command and ceiling are an explicitly approved setting for this unit.

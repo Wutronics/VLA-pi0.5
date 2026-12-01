@@ -274,6 +274,9 @@ class D3RightArmController(BaseRobotController):
         self._gripper_input_max = float(gripper.get("input_max", 3584.0))
         self._gripper_min_m = float(gripper.get("min_opening_m", 0.0))
         self._gripper_max_m = float(gripper.get("max_opening_m", 0.077))
+        self._gripper_feedback_tolerance_m = float(
+            gripper.get("feedback_tolerance_m", 0.0001)
+        )
         self._gripper_max_delta_m = float(gripper.get("max_delta_m", 0.060))
         self._gripper_force_n = float(gripper.get("force_n", 3.0))
         self._gripper_max_force_n = float(gripper.get("max_force_n", 10.0))
@@ -287,6 +290,11 @@ class D3RightArmController(BaseRobotController):
                 raise ValueError("gripper input_min must be smaller than input_max")
             if not 0.0 <= self._gripper_min_m < self._gripper_max_m <= 0.077:
                 raise ValueError("gripper opening bounds must be within [0, 0.077] m")
+            if (
+                not math.isfinite(self._gripper_feedback_tolerance_m)
+                or not 0.0 <= self._gripper_feedback_tolerance_m <= 0.001
+            ):
+                raise ValueError("gripper feedback_tolerance_m must be within [0, 0.001]")
             if not 0.0 < self._gripper_max_delta_m <= self._gripper_max_m - self._gripper_min_m:
                 raise ValueError("gripper max_delta_m must fit within opening bounds")
             if not 0.0 < self._gripper_force_n <= self._gripper_max_force_n:
@@ -360,9 +368,14 @@ class D3RightArmController(BaseRobotController):
         self._last_command_time = None
         if self._gripper_enabled:
             opening_m = self._adapter.read_right_gripper()
-            if not self._gripper_min_m <= opening_m <= self._gripper_max_m:
+            if not self._gripper_feedback_in_bounds(opening_m):
                 raise SafetyViolation("right gripper feedback is outside configured opening bounds")
-            self._latest_gripper_command_m = opening_m
+            # The controller reports a fully-open 77 mm gripper as
+            # 0.077000439 m.  Accept this measurement-scale rounding, then
+            # retain a command that lies exactly in the configured interval.
+            self._latest_gripper_command_m = float(
+                np.clip(opening_m, self._gripper_min_m, self._gripper_max_m)
+            )
         if self._startup_pose_enabled:
             self._move_to_startup_pose()
         elif self._startup_trajectory_enabled:
@@ -373,6 +386,14 @@ class D3RightArmController(BaseRobotController):
         if self._adapter is not None:
             self._adapter.close()
             self._adapter = None
+
+    def _gripper_feedback_in_bounds(self, opening_m: float) -> bool:
+        return (
+            math.isfinite(opening_m)
+            and self._gripper_min_m - self._gripper_feedback_tolerance_m
+            <= opening_m
+            <= self._gripper_max_m + self._gripper_feedback_tolerance_m
+        )
 
     def align_for_teleop(self, left_target, right_target, duration, frequency):
         del left_target, duration, frequency

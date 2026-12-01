@@ -200,6 +200,20 @@ class D3ExoskeletonMappingTest(unittest.TestCase):
         action = controller.action_for_dataset(np.zeros(14, dtype=np.float32))
         self.assertAlmostEqual(float(action[-1]), 0.077, places=6)
 
+    def test_gripper_feedback_tolerance_accepts_controller_open_rounding(self) -> None:
+        config = _config()
+        config["gripper"] = {
+            "enabled": True,
+            "min_opening_m": 0.0,
+            "max_opening_m": 0.077,
+            "feedback_tolerance_m": 0.0001,
+            "max_delta_m": 0.060,
+            "force_n": 3.0,
+        }
+        controller = D3RightArmController(config)
+        self.assertTrue(controller._gripper_feedback_in_bounds(0.07700043904852821))
+        self.assertFalse(controller._gripper_feedback_in_bounds(0.0772))
+
     def test_dry_run_startup_pose_sets_forward_ready_state_without_hardware(self) -> None:
         config = _config()
         config["startup_pose"] = {
