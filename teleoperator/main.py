@@ -209,28 +209,35 @@ class ExoTeleopRecorder:
 
     def init_hardware(self):
         print("\n[硬件初始化]")
-        self.exo = ExoReader(exo_cfg = self.config["exo"])
-        self.exo.open()
-        time.sleep(0.5)
-        # self.robot_ctrl = RobotController()
-        self.robot_ctrl = create_robot_controller(self.config["robot"])
-        self.robot_ctrl.open(10)
-        if not self.robot_ctrl.requires_home:
-            self.state = self.State.HOME
-        # self.robot_reader = RobotReader()
-        camera_shapes = self._init_cameras()
-        self.camera_shapes = {
-            f"observation.images.{name}": shape for name, shape in camera_shapes.items()
-        }
-        self.camera_feature_names = {
-            f"observation.images.{name}": name for name in camera_shapes
-        }
-        self.has_video = len(self.camera_shapes) > 0
-        self.camera_required_unavailable = bool(
-            self.camera_broker
-            and len(camera_shapes) != len(self.camera_broker.configured_names)
-        )
-        print("[硬件初始化] 完成\n")
+        try:
+            self.exo = ExoReader(exo_cfg = self.config["exo"])
+            self.exo.open()
+            time.sleep(0.5)
+            # self.robot_ctrl = RobotController()
+            self.robot_ctrl = create_robot_controller(self.config["robot"])
+            self.robot_ctrl.open(10)
+            if not self.robot_ctrl.requires_home:
+                self.state = self.State.HOME
+            # self.robot_reader = RobotReader()
+            camera_shapes = self._init_cameras()
+            self.camera_shapes = {
+                f"observation.images.{name}": shape for name, shape in camera_shapes.items()
+            }
+            self.camera_feature_names = {
+                f"observation.images.{name}": name for name in camera_shapes
+            }
+            self.has_video = len(self.camera_shapes) > 0
+            self.camera_required_unavailable = bool(
+                self.camera_broker
+                and len(camera_shapes) != len(self.camera_broker.configured_names)
+            )
+            print("[硬件初始化] 完成\n")
+        except Exception:
+            # Startup pose and workspace validation happen while opening the
+            # controller.  Do not leave an armed D3 or an open serial/camera
+            # handle behind if any initialization step rejects the session.
+            self.release_hardware()
+            raise
 
     def init_dashboard(self) -> None:
         # Existing collection configurations keep their prior behaviour unless

@@ -1,10 +1,36 @@
 from __future__ import annotations
 
+import os
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 from teleoperator.robot_impl.d3_right_robot import D3RightArmController
+
+
+class _StartupAdapter:
+    """No-network double for startup trajectory branch tests."""
+
+    def __init__(self, current: list[float]) -> None:
+        self.current = list(current)
+        self.move_calls: list[tuple[list[float], float]] = []
+        self.workspace_targets: list[list[float]] = []
+        self.disarm_reasons: list[str] = []
+
+    def read_snapshot(self):
+        return SimpleNamespace(right_joint_position_rad=tuple(self.current))
+
+    def validate_workspace_target(self, target: list[float]) -> None:
+        self.workspace_targets.append(list(target))
+
+    def move_joint(self, target: list[float], *, duration_s: float):
+        self.move_calls.append((list(target), duration_s))
+        self.current = list(target)
+
+    def disarm_motion(self, reason: str) -> None:
+        self.disarm_reasons.append(reason)
 
 
 def _config() -> dict:
@@ -135,6 +161,76 @@ class D3ExoskeletonMappingTest(unittest.TestCase):
         action = controller.action_for_dataset(np.zeros(14, dtype=np.float32))
         self.assertEqual(action.shape, (8,))
         self.assertAlmostEqual(float(action[-1]), 0.017, places=6)
+
+    def test_dry_run_startup_pose_sets_forward_ready_state_without_hardware(self) -> None:
+        config = _config()
+        config["startup_pose"] = {
+            "enabled": True,
+            "target_joint_rad": [-1.5708, 0, 0, 0, 0, 0, 0],
+        }
+        controller = D3RightArmController(config)
+        controller.open()
+        np.testing.assert_allclose(
+            controller.get_joint_state(),
+            np.array([-1.5708, 0, 0, 0, 0, 0, 0], dtype=np.float32),
+        )
+
+    def test_dry_run_startup_trajectory_uses_verified_final_waypoint(self) -> None:
+        config = _config()
+        config["startup_trajectory"] = {
+            "enabled": True,
+            "waypoints": [
+                {"name": "P0", "joint_rad": [0.0] * 7},
+                {"name": "P1", "joint_rad": [0.1] + [0.0] * 6},
+            ],
+        }
+        controller = D3RightArmController(config)
+        controller.open()
+        np.testing.assert_allclose(
+            controller.get_joint_state(),
+            np.array([0.1, 0, 0, 0, 0, 0, 0], dtype=np.float32),
+        )
+
+    def test_startup_pose_and_trajectory_cannot_be_enabled_together(self) -> None:
+        config = _config()
+        config["startup_pose"] = {
+            "enabled": True,
+            "target_joint_rad": [0.0] * 7,
+        }
+        config["startup_trajectory"] = {
+            "enabled": True,
+            "waypoints": [
+                {"name": "P0", "joint_rad": [0.0] * 7},
+                {"name": "P1", "joint_rad": [0.1] + [0.0] * 6},
+            ],
+        }
+        with self.assertRaisesRegex(ValueError, "only one"):
+            D3RightArmController(config)
+
+    def test_near_final_startup_state_uses_position_target_resume(self) -> None:
+        config = _config()
+        config["startup_trajectory"] = {
+            "enabled": True,
+            "resume_tolerance_deg": 5.0,
+            "resume_duration_s": 3.0,
+            "waypoints": [
+                {"name": "P0", "joint_rad": [0.0] * 7},
+                {"name": "P3", "joint_rad": [0.5] + [0.0] * 6},
+            ],
+        }
+        controller = D3RightArmController(config)
+        adapter = _StartupAdapter([0.5 + np.radians(2.0)] + [0.0] * 6)
+        controller._adapter = adapter  # type: ignore[assignment]
+
+        with patch.dict(
+            os.environ,
+            {"D3_STARTUP_TRAJECTORY_EXECUTE": controller.STARTUP_TRAJECTORY_CONFIRMATION},
+            clear=False,
+        ):
+            controller._move_along_startup_trajectory()
+
+        self.assertEqual(adapter.move_calls, [([0.5] + [0.0] * 6, 3.0)])
+        self.assertEqual(adapter.disarm_reasons, ["startup_trajectory_resume_completed"])
 
 
 if __name__ == "__main__":

@@ -60,6 +60,8 @@ class D3RightArmController(BaseRobotController):
     requires_home = False
     alignment_moves_robot = False
     EXECUTE_CONFIRMATION = "I_UNDERSTAND_D3_RIGHT_ARM_ONLY"
+    STARTUP_POSE_CONFIRMATION = "I_CONFIRM_D3_RIGHT_STARTUP_POSE"
+    STARTUP_TRAJECTORY_CONFIRMATION = "I_CONFIRM_D3_RIGHT_STARTUP_TRAJECTORY"
 
     def __init__(self, robot_cfg: dict):
         self.cfg = dict(robot_cfg)
@@ -117,6 +119,145 @@ class D3RightArmController(BaseRobotController):
                 raise ValueError("joint_limits_rad contains an invalid interval")
             self._joint_limits = limits
 
+        startup_pose = dict(self.cfg.get("startup_pose", {}))
+        self._startup_pose_enabled = bool(startup_pose.get("enabled", False))
+        self._startup_pose_target: np.ndarray | None = None
+        if self._startup_pose_enabled:
+            self._startup_pose_target = _vector7(
+                startup_pose.get("target_joint_rad", ()), "startup_pose.target_joint_rad"
+            )
+            if self._joint_limits is not None and (
+                (self._startup_pose_target < self._joint_limits[:, 0])
+                | (self._startup_pose_target > self._joint_limits[:, 1])
+            ).any():
+                raise ValueError("startup_pose.target_joint_rad is outside joint_limits_rad")
+        self._startup_pose_frequency_hz = float(startup_pose.get("frequency_hz", 30.0))
+        self._startup_pose_timeout_s = float(startup_pose.get("timeout_s", 20.0))
+        self._startup_pose_tolerance_rad = math.radians(
+            float(startup_pose.get("tolerance_deg", 3.0))
+        )
+        self._startup_pose_max_step_rad = math.radians(
+            float(startup_pose.get("max_command_step_deg", 1.0))
+        )
+        self._startup_pose_max_velocity_rad_s = np.deg2rad(
+            _positive_vector7(
+                startup_pose.get("max_velocity_deg_s", 15.0),
+                "startup_pose.max_velocity_deg_s",
+            )
+        )
+        self._startup_pose_max_acceleration_rad_s2 = np.deg2rad(
+            _positive_vector7(
+                startup_pose.get("max_acceleration_deg_s2", 45.0),
+                "startup_pose.max_acceleration_deg_s2",
+            )
+        )
+        if (
+            not math.isfinite(self._startup_pose_frequency_hz)
+            or self._startup_pose_frequency_hz <= 0
+            or not math.isfinite(self._startup_pose_timeout_s)
+            or self._startup_pose_timeout_s <= 0
+            or not math.isfinite(self._startup_pose_tolerance_rad)
+            or self._startup_pose_tolerance_rad <= 0
+            or not math.isfinite(self._startup_pose_max_step_rad)
+            or self._startup_pose_max_step_rad <= 0
+        ):
+            raise ValueError("startup_pose timing and limits must be finite and positive")
+
+        workspace_guard = dict(self.cfg.get("workspace_guard", {}))
+        self._workspace_guard_enabled = bool(workspace_guard.get("enabled", False))
+        self._min_flange_x_m: float | None = None
+        if self._workspace_guard_enabled:
+            self._min_flange_x_m = float(workspace_guard.get("min_flange_x_m", 0.0))
+            if not math.isfinite(self._min_flange_x_m):
+                raise ValueError("workspace_guard.min_flange_x_m must be finite")
+        self._flange_tool_index = int(workspace_guard.get("flange_tool_index", 0))
+        if self._flange_tool_index < 0:
+            raise ValueError("workspace_guard.flange_tool_index must be non-negative")
+
+        startup_trajectory = dict(self.cfg.get("startup_trajectory", {}))
+        self._startup_trajectory_enabled = bool(startup_trajectory.get("enabled", False))
+        self._startup_trajectory: list[tuple[str, np.ndarray]] = []
+        if self._startup_pose_enabled and self._startup_trajectory_enabled:
+            raise ValueError("enable only one of startup_pose or startup_trajectory")
+        if self._startup_trajectory_enabled:
+            raw_waypoints = startup_trajectory.get("waypoints", [])
+            if not isinstance(raw_waypoints, list) or len(raw_waypoints) < 2:
+                raise ValueError("startup_trajectory.waypoints must contain at least start and end")
+            names: set[str] = set()
+            for index, raw_waypoint in enumerate(raw_waypoints):
+                if not isinstance(raw_waypoint, dict):
+                    raise ValueError("each startup trajectory waypoint must be a mapping")
+                name = str(raw_waypoint.get("name", f"P{index}"))
+                if not name or name in names:
+                    raise ValueError("startup trajectory waypoint names must be unique")
+                names.add(name)
+                target = _vector7(
+                    raw_waypoint.get("joint_rad", ()),
+                    f"startup_trajectory.waypoints[{index}].joint_rad",
+                )
+                if self._joint_limits is not None and (
+                    (target < self._joint_limits[:, 0]) | (target > self._joint_limits[:, 1])
+                ).any():
+                    raise ValueError(f"startup trajectory waypoint {name} is outside joint_limits_rad")
+                self._startup_trajectory.append((name, target))
+        self._startup_trajectory_frequency_hz = float(
+            startup_trajectory.get("frequency_hz", 30.0)
+        )
+        self._startup_trajectory_timeout_s = float(
+            startup_trajectory.get("segment_timeout_s", 15.0)
+        )
+        self._startup_trajectory_tolerance_rad = math.radians(
+            float(startup_trajectory.get("waypoint_tolerance_deg", 3.0))
+        )
+        self._startup_trajectory_start_tolerance_rad = math.radians(
+            float(startup_trajectory.get("start_tolerance_deg", 3.0))
+        )
+        self._startup_trajectory_resume_tolerance_rad = math.radians(
+            float(startup_trajectory.get("resume_tolerance_deg", 5.0))
+        )
+        self._startup_trajectory_resume_duration_s = float(
+            startup_trajectory.get(
+                "resume_duration_s", self.cfg.get("minimum_move_duration_s", 3.0)
+            )
+        )
+        self._startup_trajectory_max_step_rad = math.radians(
+            float(startup_trajectory.get("max_command_step_deg", 1.0))
+        )
+        self._startup_trajectory_max_velocity_rad_s = np.deg2rad(
+            _positive_vector7(
+                startup_trajectory.get("max_velocity_deg_s", 10.0),
+                "startup_trajectory.max_velocity_deg_s",
+            )
+        )
+        self._startup_trajectory_max_acceleration_rad_s2 = np.deg2rad(
+            _positive_vector7(
+                startup_trajectory.get("max_acceleration_deg_s2", 30.0),
+                "startup_trajectory.max_acceleration_deg_s2",
+            )
+        )
+        if self._startup_trajectory_enabled and (
+            not math.isfinite(self._startup_trajectory_frequency_hz)
+            or self._startup_trajectory_frequency_hz <= 0
+            or not math.isfinite(self._startup_trajectory_timeout_s)
+            or self._startup_trajectory_timeout_s <= 0
+            or not math.isfinite(self._startup_trajectory_tolerance_rad)
+            or self._startup_trajectory_tolerance_rad <= 0
+            or not math.isfinite(self._startup_trajectory_start_tolerance_rad)
+            or self._startup_trajectory_start_tolerance_rad <= 0
+            or not math.isfinite(self._startup_trajectory_resume_tolerance_rad)
+            or self._startup_trajectory_resume_tolerance_rad <= 0
+            or self._startup_trajectory_resume_tolerance_rad > self._max_feedback_error_rad
+            or not math.isfinite(self._startup_trajectory_resume_duration_s)
+            or self._startup_trajectory_resume_duration_s
+            < float(self.cfg.get("minimum_move_duration_s", 3.0))
+            or not math.isfinite(self._startup_trajectory_max_step_rad)
+            or self._startup_trajectory_max_step_rad <= 0
+        ):
+            raise ValueError(
+                "startup trajectory timing and limits must be finite and positive; "
+                "resume tolerance must fit within max_feedback_error_deg"
+            )
+
         self._adapter: D3RightArmSafetyAdapter | None = None
         self._exo_reference: np.ndarray | None = None
         self._robot_reference: np.ndarray | None = None
@@ -165,6 +306,14 @@ class D3RightArmController(BaseRobotController):
         del speed  # D3 speed is configured and verified on the pendant.
         if self.dry_run:
             print("[D3] DRY RUN：不连接控制器、不发送运动命令")
+            if self._startup_trajectory_enabled:
+                self._dry_state = self._startup_trajectory[-1][1].copy()
+                self._latest_command = self._dry_state.copy()
+                print("[D3] DRY RUN：已设置右臂示教初始化轨迹终点，不发送运动命令")
+            elif self._startup_pose_enabled and self._startup_pose_target is not None:
+                self._dry_state = self._startup_pose_target.copy()
+                self._latest_command = self._startup_pose_target.copy()
+                print("[D3] DRY RUN：已设置右臂启动预备位姿，不发送运动命令")
             return True
 
         if not self.cfg.get("mapping_verified", False):
@@ -191,6 +340,8 @@ class D3RightArmController(BaseRobotController):
                 self.cfg.get("tracking_status_interval_ms", 200)
             ) / 1000.0,
             global_task_stop_verified=True,
+            min_flange_x_m=self._min_flange_x_m,
+            flange_tool_index=self._flange_tool_index,
             log_path=Path(self.cfg.get("command_log_path", "artifacts/evaluation/d3-teleop.jsonl")),
         )
         self._adapter = D3RightArmSafetyAdapter.from_carm(
@@ -208,6 +359,10 @@ class D3RightArmController(BaseRobotController):
             if not self._gripper_min_m <= opening_m <= self._gripper_max_m:
                 raise SafetyViolation("right gripper feedback is outside configured opening bounds")
             self._latest_gripper_command_m = opening_m
+        if self._startup_pose_enabled:
+            self._move_to_startup_pose()
+        elif self._startup_trajectory_enabled:
+            self._move_along_startup_trajectory()
         return True
 
     def close(self):
@@ -307,22 +462,40 @@ class D3RightArmController(BaseRobotController):
             )
         return self._robot_reference + mapped_delta
 
-    def _limit_target(self, requested: np.ndarray, now: float) -> np.ndarray:
+    def _limit_target(
+        self,
+        requested: np.ndarray,
+        now: float,
+        *,
+        max_command_step_rad: float | None = None,
+        max_velocity_rad_s: np.ndarray | None = None,
+        max_acceleration_rad_s2: np.ndarray | None = None,
+        initial_frequency_hz: float | None = None,
+    ) -> np.ndarray:
         """Apply acceleration, velocity, and per-command displacement limits."""
         if self._last_command_time is None:
             # Use the configured stream period for the first command instead
             # of an arbitrarily small wall-clock interval.
-            dt_s = 1.0 / float(self.cfg.get("stream_frequency_hz", 10.0))
+            dt_s = 1.0 / float(
+                initial_frequency_hz or self.cfg.get("stream_frequency_hz", 10.0)
+            )
         else:
             dt_s = min(max(now - self._last_command_time, 0.001), 0.25)
 
         error = requested - self._latest_command
+        velocity_limit = self._max_velocity_rad_s if max_velocity_rad_s is None else max_velocity_rad_s
+        acceleration_limit = (
+            self._max_acceleration_rad_s2
+            if max_acceleration_rad_s2 is None
+            else max_acceleration_rad_s2
+        )
+        step_limit = self._max_command_step_rad if max_command_step_rad is None else max_command_step_rad
         desired_velocity = np.clip(
             error / dt_s,
-            -self._max_velocity_rad_s,
-            self._max_velocity_rad_s,
+            -velocity_limit,
+            velocity_limit,
         )
-        max_velocity_change = self._max_acceleration_rad_s2 * dt_s
+        max_velocity_change = acceleration_limit * dt_s
         velocity = self._latest_velocity + np.clip(
             desired_velocity - self._latest_velocity,
             -max_velocity_change,
@@ -330,8 +503,8 @@ class D3RightArmController(BaseRobotController):
         )
         step = np.clip(
             velocity * dt_s,
-            -self._max_command_step_rad,
-            self._max_command_step_rad,
+            -step_limit,
+            step_limit,
         )
 
         # Snap only when the proposed step approaches the target from the
@@ -345,6 +518,141 @@ class D3RightArmController(BaseRobotController):
         self._latest_velocity = velocity
         self._last_command_time = now
         return self._latest_command + step
+
+    def _stream_to_startup_target(
+        self,
+        target: np.ndarray,
+        *,
+        label: str,
+        frequency_hz: float,
+        timeout_s: float,
+        tolerance_rad: float,
+        max_step_rad: float,
+        max_velocity_rad_s: np.ndarray,
+        max_acceleration_rad_s2: np.ndarray,
+    ) -> None:
+        """Reach one already-approved initialization waypoint safely."""
+        assert self._adapter is not None
+        self._adapter.validate_workspace_target(target.tolist())
+        self._latest_velocity.fill(0.0)
+        self._last_command_time = None
+        self._latest_command = np.asarray(
+            self._adapter.read_snapshot().right_joint_position_rad, dtype=np.float64
+        )
+        print(f"[D3] 正在低速进入初始化路点 {label}")
+        started = time.monotonic()
+        next_feedback_check = started
+        period_s = 1.0 / frequency_hz
+        while True:
+            now = time.monotonic()
+            if now - started > timeout_s:
+                self._adapter.stop_motion(f"startup_waypoint_{label}_timeout")
+                raise SafetyViolation(f"startup waypoint {label} timed out; task_stop was sent")
+            limited = self._limit_target(
+                target,
+                now,
+                max_command_step_rad=max_step_rad,
+                max_velocity_rad_s=max_velocity_rad_s,
+                max_acceleration_rad_s2=max_acceleration_rad_s2,
+                initial_frequency_hz=frequency_hz,
+            )
+            self._latest_command = np.asarray(
+                self._adapter.track_joint(limited.tolist()), dtype=np.float64
+            )
+            if now >= next_feedback_check:
+                feedback = np.asarray(
+                    self._adapter.read_snapshot().right_joint_position_rad, dtype=np.float64
+                )
+                max_error = float(np.max(np.abs(target - feedback)))
+                if max_error <= tolerance_rad:
+                    self._latest_command = target.copy()
+                    self._latest_velocity.fill(0.0)
+                    self._last_command_time = None
+                    return
+                next_feedback_check = now + 0.10
+            elapsed = time.monotonic() - now
+            if elapsed < period_s:
+                time.sleep(period_s - elapsed)
+
+    def _move_to_startup_pose(self) -> None:
+        """Move to the configured forward-ready pose via a bounded stream."""
+        if self._adapter is None or self._startup_pose_target is None:
+            raise SafetyViolation("startup pose requires an armed live D3 adapter")
+        if os.environ.get("D3_STARTUP_POSE_EXECUTE") != self.STARTUP_POSE_CONFIRMATION:
+            raise SafetyViolation(
+                "startup pose is configured; set "
+                "D3_STARTUP_POSE_EXECUTE=I_CONFIRM_D3_RIGHT_STARTUP_POSE to run it"
+            )
+        self._stream_to_startup_target(
+            self._startup_pose_target,
+            label="forward_90",
+            frequency_hz=self._startup_pose_frequency_hz,
+            timeout_s=self._startup_pose_timeout_s,
+            tolerance_rad=self._startup_pose_tolerance_rad,
+            max_step_rad=self._startup_pose_max_step_rad,
+            max_velocity_rad_s=self._startup_pose_max_velocity_rad_s,
+            max_acceleration_rad_s2=self._startup_pose_max_acceleration_rad_s2,
+        )
+        self._adapter.disarm_motion("startup_pose_completed")
+        print("[D3] 右臂已到达前向启动位姿，等待红键捕获遥操作参考姿态")
+
+    def _move_along_startup_trajectory(self) -> None:
+        """Replay only the operator-verified joint-space initialization path."""
+        if self._adapter is None or not self._startup_trajectory:
+            raise SafetyViolation("startup trajectory requires an armed live D3 adapter")
+        if os.environ.get("D3_STARTUP_TRAJECTORY_EXECUTE") != self.STARTUP_TRAJECTORY_CONFIRMATION:
+            raise SafetyViolation(
+                "startup trajectory is configured; set "
+                "D3_STARTUP_TRAJECTORY_EXECUTE=I_CONFIRM_D3_RIGHT_STARTUP_TRAJECTORY "
+                "to run it"
+            )
+        start_name, start_target = self._startup_trajectory[0]
+        current = np.asarray(
+            self._adapter.read_snapshot().right_joint_position_rad, dtype=np.float64
+        )
+        final_name, final_target = self._startup_trajectory[-1]
+        final_error = float(np.max(np.abs(current - final_target)))
+        if final_error <= self._startup_trajectory_resume_tolerance_rad:
+            # After an interrupted run the arm may already be close to the
+            # ready pose.  A vendor point-to-point command is preferable to
+            # replaying P0->P2, which would deliberately swing rearward.
+            self._adapter.validate_workspace_target(final_target.tolist())
+            print(
+                f"[D3] 当前姿态接近 {final_name}（最大误差 "
+                f"{math.degrees(final_error):.2f}°），跳过初始化路径并使用位置目标控制"
+            )
+            self._adapter.move_joint(
+                final_target.tolist(), duration_s=self._startup_trajectory_resume_duration_s
+            )
+            self._latest_command = final_target.copy()
+            self._latest_velocity.fill(0.0)
+            self._last_command_time = None
+            self._adapter.disarm_motion("startup_trajectory_resume_completed")
+            print("[D3] 已回到初始化终点，等待红键捕获遥操作参考姿态")
+            return
+
+        self._adapter.validate_workspace_target(start_target.tolist())
+        start_error = float(np.max(np.abs(current - start_target)))
+        if start_error > self._startup_trajectory_start_tolerance_rad:
+            raise SafetyViolation(
+                f"startup trajectory requires the robot at {start_name}: "
+                f"maximum joint error is {math.degrees(start_error):.2f} deg, "
+                f"limit is {math.degrees(self._startup_trajectory_start_tolerance_rad):.2f} deg."
+            )
+        print(f"[D3] 已确认初始化起点 {start_name}，开始回放人工验证路点")
+        for name, target in self._startup_trajectory[1:]:
+            self._stream_to_startup_target(
+                target,
+                label=name,
+                frequency_hz=self._startup_trajectory_frequency_hz,
+                timeout_s=self._startup_trajectory_timeout_s,
+                tolerance_rad=self._startup_trajectory_tolerance_rad,
+                max_step_rad=self._startup_trajectory_max_step_rad,
+                max_velocity_rad_s=self._startup_trajectory_max_velocity_rad_s,
+                max_acceleration_rad_s2=self._startup_trajectory_max_acceleration_rad_s2,
+            )
+        self._adapter.disarm_motion("startup_trajectory_completed")
+        print("[D3] 初始化示教轨迹完成，等待红键捕获遥操作参考姿态")
 
     def set_joint_target(self, left_target, right_target, duration, frequency):
         del left_target, duration, frequency

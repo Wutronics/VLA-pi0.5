@@ -28,6 +28,9 @@ class D3Client(Protocol):
     def get_left_joint_pos(self) -> list[float]: ...
     def get_right_joint_pos(self) -> list[float]: ...
     def get_right_joint_vel(self) -> list[float]: ...
+    def forward_kine_right(
+        self, tool_index: int, jnt_value: list[float], quat_pose: list[float]
+    ) -> int: ...
     def move_right_joint(
         self, targets: list[float], desire_time: float, is_sync: bool
     ) -> int: ...
@@ -56,6 +59,13 @@ class RightArmSafetyConfig:
     stale_command_timeout_s: float = 0.25
     tracking_status_interval_s: float = 0.2
     global_task_stop_verified: bool = False
+    # D3 base frame: +X is forward.  ``None`` leaves the Cartesian guard
+    # disabled; any finite value rejects a target whose right-wrist flange is
+    # behind that plane.  Tool 0 deliberately means the wrist flange rather
+    # than a removable end-effector, because the protected cable is attached
+    # at the wrist.
+    min_flange_x_m: float | None = None
+    flange_tool_index: int = 0
     log_path: Path | None = None
 
 
@@ -219,6 +229,51 @@ class D3RightArmSafetyAdapter:
             )
         return target
 
+    def validate_workspace_target(self, target_rad: Iterable[float]) -> tuple[float, ...]:
+        """Reject a target that would put the right wrist behind the torso.
+
+        The vendor FK is used for every commanded target while this guard is
+        enabled.  This is intentionally a rejection rather than clipping: a
+        clipped Cartesian boundary can produce an arbitrary joint motion near
+        the boundary and is unsuitable for protecting a short wrist-camera
+        USB cable.
+        """
+        target = _finite_vector(target_rad, "right-arm target")
+        min_x = self._config.min_flange_x_m
+        if min_x is None:
+            return target
+        if not math.isfinite(min_x):
+            raise SafetyViolation("workspace minimum flange X must be finite.")
+        if not isinstance(self._config.flange_tool_index, int) or self._config.flange_tool_index < 0:
+            raise SafetyViolation("workspace flange tool index must be a non-negative integer.")
+
+        pose: list[float] = []
+        try:
+            result = self._client.forward_kine_right(
+                self._config.flange_tool_index, list(target), pose
+            )
+        except (AttributeError, TypeError) as exc:
+            raise SafetyViolation(
+                "workspace guard requires SDK forward_kine_right(tool_index, joints, pose)."
+            ) from exc
+        if result != 1:
+            raise SafetyViolation(f"vendor forward_kine_right returned {result!r}.")
+        if len(pose) < 3 or not all(math.isfinite(float(value)) for value in pose[:3]):
+            raise SafetyViolation("vendor forward_kine_right returned an invalid flange position.")
+        flange_x = float(pose[0])
+        if flange_x < min_x:
+            self._log(
+                "right_workspace_target_rejected",
+                target_rad=target,
+                flange_xyz_m=[float(value) for value in pose[:3]],
+                min_flange_x_m=min_x,
+            )
+            raise SafetyViolation(
+                "right-arm target would place the wrist flange behind the configured "
+                f"torso safety plane: x={flange_x:.4f} m < {min_x:.4f} m."
+            )
+        return target
+
     def move_joint(self, target_rad: Iterable[float], *, duration_s: float) -> RightArmSnapshot:
         """Send one right-arm point-to-point command after a fresh safety check."""
         if not self._motion_armed:
@@ -229,6 +284,7 @@ class D3RightArmSafetyAdapter:
             )
         before = self.read_snapshot()
         target = self._validate_target(target_rad, before)
+        self.validate_workspace_target(target)
         self._log("right_move_joint_requested", target_rad=target, duration_s=duration_s)
         result = self._client.move_right_joint(list(target), duration_s, True)
         if result != 1:
@@ -278,6 +334,10 @@ class D3RightArmSafetyAdapter:
         requested_target = _finite_vector(target_rad, "right-arm target")
         if not _within_limits(requested_target, self._right_joint_limits):
             raise SafetyViolation("right-arm target is outside delivered SDK limits.")
+        # Validate the operator/policy request before feedback-lead clipping.
+        # Otherwise a target behind the torso could be approached over many
+        # individually valid clipped commands.
+        self.validate_workspace_target(requested_target)
         feedback = _finite_vector(
             self._client.get_right_joint_pos(), "right positions"
         )

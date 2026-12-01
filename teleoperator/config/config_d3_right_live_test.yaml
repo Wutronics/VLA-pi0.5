@@ -25,6 +25,53 @@ robot:
   tracking_status_interval_ms: 200
   command_log_path: artifacts/evaluation/d3-right-live-test.jsonl
 
+  # 程序启动时的右臂预备姿态：关节 J1（代码 joint0）-90°、其余为 0，
+  # 在官方 D3 模型中对应手臂向本体前方伸出约 0.61 m。当前先由人工
+  # 拖动示教安全路径，因此保持关闭；导出的轨迹完成逐点 FK 检查后再启用。
+  startup_pose:
+    enabled: false
+    target_joint_rad: [-1.5708, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    frequency_hz: 30
+    max_command_step_deg: 1.0
+    max_velocity_deg_s: 15.0
+    max_acceleration_deg_s2: 45.0
+    tolerance_deg: 3.0
+    timeout_s: 20.0
+
+  # 硬性禁止右腕法兰跨到本体后方。D3 基坐标系 +X 为前方；使用 tool 0
+  # 的法兰 FK，而不是可拆卸夹爪工具坐标，确保腕部 USB 线本身受保护。
+  workspace_guard:
+    enabled: true
+    # 人工验证的 P1 清桌路点为 x=-0.340336 m；仅放宽到 -0.345 m，
+    # 超过该深度的后摆仍会在发送前被拒绝。
+    min_flange_x_m: -0.345
+    flange_tool_index: 0
+
+  # 由上位机以单关节、低速方式人工验证的初始化路径。程序仅在当前
+  # 姿态已接近 P0 时才允许回放，避免从未知姿态直接穿越工作空间。
+  startup_trajectory:
+    enabled: true
+    start_tolerance_deg: 3.0
+    # 中断后若已接近 P3，直接用厂商位置目标控制回到 P3，不再后摆到 P1。
+    # 必须小于 max_feedback_error_deg，才能通过安全适配器的反馈误差检查。
+    resume_tolerance_deg: 5.0
+    resume_duration_s: 3.0
+    waypoint_tolerance_deg: 3.0
+    frequency_hz: 30
+    max_command_step_deg: 1.0
+    max_velocity_deg_s: 10.0
+    max_acceleration_deg_s2: 30.0
+    segment_timeout_s: 15.0
+    waypoints:
+      - name: P0_park
+        joint_rad: [-0.000161, -0.000782, -0.000644, -0.000552, -0.000023, -0.000015, 0.0]
+      - name: P1_rear_clear
+        joint_rad: [0.536188, 0.000729, -0.000422, -0.000207, -0.000023, -0.000031, -0.000023]
+      - name: P2_raise_forward
+        joint_rad: [0.537423, 0.000721, -0.000422, -1.540071, -0.000031, 0.000031, -0.000023]
+      - name: P3_ready
+        joint_rad: [0.010132, 0.000690, -0.000407, -1.539902, -0.000038, 0.000038, -0.000023]
+
   # Right-hand CAN gripper.  Trigger values were observed at 512--514 at rest;
   # 512--3584 is the Qnbot analogue-trigger calibration range.  The reference
   # is captured on teleoperation entry, so entry itself never moves the gripper.

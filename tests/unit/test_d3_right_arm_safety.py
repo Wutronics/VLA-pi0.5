@@ -51,6 +51,15 @@ class _FakeD3Client:
         self.calls.append(("get_right_joint_vel", None))
         return [0.0] * 7
 
+    def forward_kine_right(
+        self, tool_index: int, jnt_value: list[float], quat_pose: list[float]
+    ) -> int:
+        self.calls.append(("forward_kine_right", (tool_index, jnt_value.copy())))
+        # Minimal deterministic FK double: joint 0 negative is in front,
+        # matching the validated D3 model convention used by this project.
+        quat_pose.extend([-float(jnt_value[0]), -0.202, 0.0, 0.0, 0.0, 0.0, 1.0])
+        return 1
+
     def move_right_joint(self, targets: list[float], desire_time: float, is_sync: bool) -> int:
         self.calls.append(("move_right_joint", (targets, desire_time, is_sync)))
         self.right_position = targets.copy()
@@ -195,6 +204,37 @@ class D3RightArmSafetyAdapterTest(unittest.TestCase):
             payload for name, payload in self.client.calls if name == "track_right_joint"
         ]
         self.assertEqual(track_calls[-1], ([0.05] + [0.0] * 6, -1.0))
+
+    def test_workspace_guard_rejects_rear_wrist_target_before_tracking(self) -> None:
+        adapter = D3RightArmSafetyAdapter(
+            self.client,
+            RightArmSafetyConfig(
+                tracking_enabled=True,
+                global_task_stop_verified=True,
+                max_joint_step_rad=0.05,
+                min_flange_x_m=0.03,
+                flange_tool_index=0,
+            ),
+        )
+        adapter.arm_motion()
+        with self.assertRaisesRegex(SafetyViolation, "behind the configured torso"):
+            adapter.track_joint([0.10] + [0.0] * 6)
+        self.assertTrue(any(name == "forward_kine_right" for name, _ in self.client.calls))
+        self.assertFalse(any(name == "track_right_joint" for name, _ in self.client.calls))
+
+    def test_workspace_guard_allows_forward_wrist_target(self) -> None:
+        adapter = D3RightArmSafetyAdapter(
+            self.client,
+            RightArmSafetyConfig(
+                tracking_enabled=True,
+                global_task_stop_verified=True,
+                max_joint_step_rad=0.05,
+                min_flange_x_m=0.03,
+            ),
+        )
+        adapter.arm_motion()
+        adapter.track_joint([-0.04] + [0.0] * 6)
+        self.assertTrue(any(name == "track_right_joint" for name, _ in self.client.calls))
 
     def test_gripper_requires_arm_preflight_then_uses_right_endpoint_only(self) -> None:
         with self.assertRaisesRegex(SafetyViolation, "motion is not armed"):
