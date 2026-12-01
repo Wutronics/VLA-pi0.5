@@ -48,5 +48,28 @@ class JointVelocityAccelerationLimiterTest(unittest.TestCase):
         np.testing.assert_allclose(limiter.velocity, [0.0] * 7)
 
 
+class StartupWaypointTest(unittest.TestCase):
+    def test_extracts_operator_verified_ready_path(self) -> None:
+        config = {
+            "robot": {
+                "startup_trajectory": {
+                    "enabled": True,
+                    "waypoints": [
+                        {"name": "P0", "joint_rad": [0.0] * 7},
+                        {"name": "P3_ready", "joint_rad": [0.1] * 7},
+                    ],
+                }
+            }
+        }
+        waypoints = MODULE._configured_startup_waypoints(config)
+        self.assertEqual([name for name, _ in waypoints], ["P0", "P3_ready"])
+        np.testing.assert_allclose(waypoints[-1][1], [0.1] * 7)
+
+    def test_rejects_disabled_startup_path(self) -> None:
+        with self.assertRaisesRegex(ValueError, "must be enabled"):
+            MODULE._configured_startup_waypoints(
+                {"robot": {"startup_trajectory": {"enabled": False}}}
+            )
+
 if __name__ == "__main__":
     unittest.main()

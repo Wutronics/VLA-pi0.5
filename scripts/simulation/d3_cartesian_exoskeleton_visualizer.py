@@ -101,6 +101,61 @@ def _synthetic_exo(elapsed_s: float) -> np.ndarray:
     return result
 
 
+def _configured_startup_waypoints(config: dict) -> list[tuple[str, np.ndarray]]:
+    """Return the operator-verified P0..ready path from the shared profile."""
+    startup = config.get("robot", {}).get("startup_trajectory", {})
+    if not startup.get("enabled", False):
+        raise ValueError("robot.startup_trajectory must be enabled for ready-pose simulation")
+    raw_waypoints = startup.get("waypoints")
+    if not isinstance(raw_waypoints, list) or len(raw_waypoints) < 2:
+        raise ValueError("robot.startup_trajectory requires at least two waypoints")
+    waypoints: list[tuple[str, np.ndarray]] = []
+    for index, raw in enumerate(raw_waypoints):
+        if not isinstance(raw, dict):
+            raise ValueError("startup waypoint must be a mapping")
+        name = str(raw.get("name", f"P{index}"))
+        waypoints.append(
+            (name, _vector7(raw.get("joint_rad", ()), f"startup waypoint {name}"))
+        )
+    return waypoints
+
+
+def _move_simulation_to_ready(
+    sim: D3RightArmSim,
+    waypoints: list[tuple[str, np.ndarray]],
+    *,
+    segment_duration_s: float,
+) -> np.ndarray:
+    """Replay the same verified initialization path used by the real D3."""
+    if not math.isfinite(segment_duration_s) or segment_duration_s <= 0.0:
+        raise ValueError("startup segment duration must be finite and positive")
+    current = np.asarray(sim.state().joint_position_rad, dtype=np.float64)
+    print("[仿真初始化] 回放与真机相同的预备路径：")
+    for name, target in waypoints:
+        maximum_error_deg = math.degrees(float(np.max(np.abs(target - current))))
+        if maximum_error_deg <= 0.25:
+            print(f"  - {name}: 已在该路点，跳过")
+            continue
+        print(f"  - {name}: 移动中（最大关节变化 {maximum_error_deg:.1f}°）")
+        state = sim.move_joint(
+            target,
+            duration_s=segment_duration_s,
+            settle_s=0.10,
+        )
+        current = np.asarray(state.joint_position_rad, dtype=np.float64)
+    final_name, final_target = waypoints[-1]
+    final_error_deg = math.degrees(float(np.max(np.abs(current - final_target))))
+    if final_error_deg > 3.0:
+        raise RuntimeError(
+            f"simulation did not reach {final_name}: maximum error {final_error_deg:.2f} deg"
+        )
+    print(
+        f"[仿真初始化] 已到达 {final_name} 向前预备位，"
+        f"最大关节误差 {final_error_deg:.2f}°"
+    )
+    return current
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -114,6 +169,17 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--duration-s", type=float, default=None)
     parser.add_argument("--control-hz", type=float, default=50.0)
+    parser.add_argument(
+        "--startup-segment-s",
+        type=float,
+        default=1.5,
+        help="simulated duration of each P0..ready initialization segment",
+    )
+    parser.add_argument(
+        "--skip-ready-pose",
+        action="store_true",
+        help="debug only: start from the MuJoCo default instead of P3_ready",
+    )
     parser.add_argument(
         "--log",
         default=None,
@@ -138,6 +204,8 @@ def main() -> int:
         raise SystemExit("--duration-s must be positive")
     if args.maximum_consecutive_ik_failures < 1:
         raise SystemExit("--maximum-consecutive-ik-failures must be positive")
+    if not math.isfinite(args.startup_segment_s) or args.startup_segment_s <= 0.0:
+        raise SystemExit("--startup-segment-s must be positive")
 
     config = load_config(args.config)
     geometry = RightArmGeometry.from_config(config["exo"]["kinematics"])
@@ -189,9 +257,20 @@ def main() -> int:
     ik_failure_count = 0
     consecutive_ik_failures = 0
     active = bool(args.synthetic)
-    with D3RightArmSim(render=not args.no_render, realtime=False) as sim:
+    with D3RightArmSim(
+        render=not args.no_render,
+        realtime=not args.no_render,
+    ) as sim:
+        if not args.skip_ready_pose:
+            actual = _move_simulation_to_ready(
+                sim,
+                _configured_startup_waypoints(config),
+                segment_duration_s=args.startup_segment_s,
+            )
+        else:
+            actual = np.asarray(sim.state().joint_position_rad, dtype=np.float64)
+            print("[仿真初始化] 调试参数已跳过 P3_ready；不得据此做方向验收")
         physics_steps = max(1, round((1.0 / args.control_hz) / sim.timestep_s))
-        actual = np.asarray(sim.state().joint_position_rad, dtype=np.float64)
         limiter = JointVelocityAccelerationLimiter(actual, velocity, acceleration)
         previous_ik = actual.copy()
         captured_robot_pose: np.ndarray | None = None
