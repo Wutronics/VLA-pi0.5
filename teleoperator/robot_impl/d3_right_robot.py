@@ -73,6 +73,14 @@ class D3RightArmController(BaseRobotController):
         self._max_feedback_error_rad = math.radians(
             float(self.cfg.get("max_feedback_error_deg", legacy_step_deg))
         )
+        self._max_position_target_error_rad = math.radians(
+            float(
+                self.cfg.get(
+                    "max_position_target_error_deg",
+                    self.cfg.get("max_feedback_error_deg", legacy_step_deg),
+                )
+            )
+        )
         if (
             not math.isfinite(self._max_command_step_rad)
             or self._max_command_step_rad <= 0
@@ -83,6 +91,11 @@ class D3RightArmController(BaseRobotController):
             or self._max_feedback_error_rad <= 0
         ):
             raise ValueError("max_feedback_error_deg must be finite and positive")
+        if (
+            not math.isfinite(self._max_position_target_error_rad)
+            or self._max_position_target_error_rad <= 0
+        ):
+            raise ValueError("max_position_target_error_deg must be finite and positive")
         self._max_velocity_rad_s = np.deg2rad(
             _positive_vector7(self.cfg.get("max_velocity_deg_s", 5.0), "max_velocity_deg_s")
         )
@@ -212,8 +225,17 @@ class D3RightArmController(BaseRobotController):
         self._startup_trajectory_start_tolerance_rad = math.radians(
             float(startup_trajectory.get("start_tolerance_deg", 3.0))
         )
-        self._startup_trajectory_resume_tolerance_rad = math.radians(
-            float(startup_trajectory.get("resume_tolerance_deg", 5.0))
+        resume_j1_percent_range = np.asarray(
+            startup_trajectory.get("resume_j1_percent_range", [40.0, 60.0]),
+            dtype=np.float64,
+        )
+        if resume_j1_percent_range.shape != (2,) or not np.isfinite(resume_j1_percent_range).all():
+            raise ValueError("startup_trajectory.resume_j1_percent_range must be [min, max]")
+        if not 0.0 <= resume_j1_percent_range[0] <= resume_j1_percent_range[1] <= 100.0:
+            raise ValueError("startup_trajectory.resume_j1_percent_range must be within 0..100")
+        self._startup_trajectory_resume_j1_percent_range = resume_j1_percent_range
+        self._startup_trajectory_resume_j4_max_percent = float(
+            startup_trajectory.get("resume_j4_max_percent", 20.0)
         )
         self._startup_trajectory_resume_duration_s = float(
             startup_trajectory.get(
@@ -244,9 +266,8 @@ class D3RightArmController(BaseRobotController):
             or self._startup_trajectory_tolerance_rad <= 0
             or not math.isfinite(self._startup_trajectory_start_tolerance_rad)
             or self._startup_trajectory_start_tolerance_rad <= 0
-            or not math.isfinite(self._startup_trajectory_resume_tolerance_rad)
-            or self._startup_trajectory_resume_tolerance_rad <= 0
-            or self._startup_trajectory_resume_tolerance_rad > self._max_feedback_error_rad
+            or not math.isfinite(self._startup_trajectory_resume_j4_max_percent)
+            or not 0.0 <= self._startup_trajectory_resume_j4_max_percent <= 100.0
             or not math.isfinite(self._startup_trajectory_resume_duration_s)
             or self._startup_trajectory_resume_duration_s
             < float(self.cfg.get("minimum_move_duration_s", 3.0))
@@ -255,7 +276,7 @@ class D3RightArmController(BaseRobotController):
         ):
             raise ValueError(
                 "startup trajectory timing and limits must be finite and positive; "
-                "resume tolerance must fit within max_feedback_error_deg"
+                "resume gate values must be within their configured ranges"
             )
 
         self._adapter: D3RightArmSafetyAdapter | None = None
@@ -333,6 +354,7 @@ class D3RightArmController(BaseRobotController):
 
         safety = RightArmSafetyConfig(
             max_joint_step_rad=self._max_feedback_error_rad,
+            max_position_target_error_rad=self._max_position_target_error_rad,
             minimum_move_duration_s=float(self.cfg.get("minimum_move_duration_s", 3.0)),
             tracking_enabled=True,
             stale_command_timeout_s=float(self.cfg.get("stale_command_timeout_ms", 250)) / 1000.0,
@@ -607,19 +629,36 @@ class D3RightArmController(BaseRobotController):
                 "to run it"
             )
         start_name, start_target = self._startup_trajectory[0]
-        current = np.asarray(
-            self._adapter.read_snapshot().right_joint_position_rad, dtype=np.float64
-        )
+        snapshot = self._adapter.read_snapshot()
+        current = np.asarray(snapshot.right_joint_position_rad, dtype=np.float64)
         final_name, final_target = self._startup_trajectory[-1]
-        final_error = float(np.max(np.abs(current - final_target)))
-        if final_error <= self._startup_trajectory_resume_tolerance_rad:
+        limits = np.asarray(snapshot.right_joint_limits_rad, dtype=np.float64)
+        if limits.shape != (7, 2):
+            raise SafetyViolation("startup trajectory received invalid right-arm joint limits")
+        span = limits[:, 1] - limits[:, 0]
+        if not np.all(np.isfinite(span)) or np.any(span <= 0):
+            raise SafetyViolation("startup trajectory received invalid right-arm joint-limit spans")
+        percent = (current - limits[:, 0]) / span * 100.0
+        j1_percent = float(percent[0])
+        j4_percent = float(percent[3])
+        # This is deliberately the complete resume predicate.  It uses the
+        # pendant's normalized slider display, so the interrupted P2/P3
+        # corridor can be recognized without requiring the operator to
+        # reproduce every remaining joint exactly.
+        in_resume_corridor = (
+            self._startup_trajectory_resume_j1_percent_range[0]
+            <= j1_percent
+            <= self._startup_trajectory_resume_j1_percent_range[1]
+            and j4_percent < self._startup_trajectory_resume_j4_max_percent
+        )
+        if in_resume_corridor:
             # After an interrupted run the arm may already be close to the
-            # ready pose.  A vendor point-to-point command is preferable to
-            # replaying P0->P2, which would deliberately swing rearward.
+            # ready corridor. A vendor point-to-point command is preferable
+            # to replaying P0->P2, which would deliberately swing rearward.
             self._adapter.validate_workspace_target(final_target.tolist())
             print(
-                f"[D3] 当前姿态接近 {final_name}（最大误差 "
-                f"{math.degrees(final_error):.2f}°），跳过初始化路径并使用位置目标控制"
+                f"[D3] 当前姿态在恢复走廊内（J1={j1_percent:.1f}%，"
+                f"J4={j4_percent:.1f}%），跳过初始化路径并使用位置目标控制到 {final_name}"
             )
             self._adapter.move_joint(
                 final_target.tolist(), duration_s=self._startup_trajectory_resume_duration_s

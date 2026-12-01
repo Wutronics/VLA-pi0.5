@@ -20,7 +20,18 @@ class _StartupAdapter:
         self.disarm_reasons: list[str] = []
 
     def read_snapshot(self):
-        return SimpleNamespace(right_joint_position_rad=tuple(self.current))
+        return SimpleNamespace(
+            right_joint_position_rad=tuple(self.current),
+            right_joint_limits_rad=(
+                (-2.7925, 2.7925),
+                (-3.1416, 0.2618),
+                (-2.7925, 2.7925),
+                (-2.0944, 2.0944),
+                (-2.7925, 2.7925),
+                (-1.5708, 1.5708),
+                (-1.5708, 1.5708),
+            ),
+        )
 
     def validate_workspace_target(self, target: list[float]) -> None:
         self.workspace_targets.append(list(target))
@@ -211,15 +222,19 @@ class D3ExoskeletonMappingTest(unittest.TestCase):
         config = _config()
         config["startup_trajectory"] = {
             "enabled": True,
-            "resume_tolerance_deg": 5.0,
+            "resume_j1_percent_range": [40.0, 60.0],
+            "resume_j4_max_percent": 20.0,
             "resume_duration_s": 3.0,
             "waypoints": [
                 {"name": "P0", "joint_rad": [0.0] * 7},
-                {"name": "P3", "joint_rad": [0.5] + [0.0] * 6},
+                {"name": "P3", "joint_rad": [0.01, 0.0, 0.0, -1.54, 0.0, 0.0, 0.0]},
             ],
         }
         controller = D3RightArmController(config)
-        adapter = _StartupAdapter([0.5 + np.radians(2.0)] + [0.0] * 6)
+        # J1 is near the middle of its pendant slider and J4 is below 20%.
+        # The remaining joints are deliberately far from P3: they must not
+        # affect the resume decision.
+        adapter = _StartupAdapter([0.5, 0.2, -0.8, -1.54, 0.6, -0.5, 0.7])
         controller._adapter = adapter  # type: ignore[assignment]
 
         with patch.dict(
@@ -229,7 +244,7 @@ class D3ExoskeletonMappingTest(unittest.TestCase):
         ):
             controller._move_along_startup_trajectory()
 
-        self.assertEqual(adapter.move_calls, [([0.5] + [0.0] * 6, 3.0)])
+        self.assertEqual(adapter.move_calls, [([0.01, 0.0, 0.0, -1.54, 0.0, 0.0, 0.0], 3.0)])
         self.assertEqual(adapter.disarm_reasons, ["startup_trajectory_resume_completed"])
 
 

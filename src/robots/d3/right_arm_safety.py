@@ -52,6 +52,10 @@ class RightArmSafetyConfig:
     """Conservative limits for the initial right-arm software baseline."""
 
     max_joint_step_rad: float = math.radians(2.0)
+    # A point-to-point command may use a separately configured feedback-error
+    # window.  ``None`` retains ``max_joint_step_rad`` for backward-compatible
+    # conservative behaviour; tracking always uses ``max_joint_step_rad``.
+    max_position_target_error_rad: float | None = None
     minimum_move_duration_s: float = 3.0
     require_servo_enabled: bool = True
     require_position_mode: bool = True
@@ -118,6 +122,14 @@ class D3RightArmSafetyAdapter:
     def __init__(self, client: D3Client, config: RightArmSafetyConfig | None = None):
         self._client = client
         self._config = config or RightArmSafetyConfig()
+        if (
+            self._config.max_position_target_error_rad is not None
+            and (
+                not math.isfinite(self._config.max_position_target_error_rad)
+                or self._config.max_position_target_error_rad <= 0
+            )
+        ):
+            raise ValueError("max_position_target_error_rad must be finite and positive")
         self._motion_armed = False
         self._tracking_active = False
         self._last_tracking_command_monotonic: float | None = None
@@ -211,7 +223,13 @@ class D3RightArmSafetyAdapter:
         self._last_tracking_status_check_monotonic = None
         self._log("motion_disarmed", reason=reason)
 
-    def _validate_target(self, target_rad: Iterable[float], snapshot: RightArmSnapshot) -> tuple[float, ...]:
+    def _validate_target(
+        self,
+        target_rad: Iterable[float],
+        snapshot: RightArmSnapshot,
+        *,
+        max_feedback_error_rad: float | None = None,
+    ) -> tuple[float, ...]:
         target = _finite_vector(target_rad, "right-arm target")
         if not _within_limits(target, snapshot.right_joint_limits_rad):
             raise SafetyViolation("right-arm target is outside delivered SDK limits.")
@@ -220,12 +238,17 @@ class D3RightArmSafetyAdapter:
             for target_value, current_value in zip(target, snapshot.right_joint_position_rad)
         )
         largest_step = max(step_errors)
-        if largest_step > self._config.max_joint_step_rad:
+        permitted_error = (
+            self._config.max_joint_step_rad
+            if max_feedback_error_rad is None
+            else max_feedback_error_rad
+        )
+        if largest_step > permitted_error:
             joint = step_errors.index(largest_step)
             raise SafetyViolation(
                 "right-arm target exceeds the configured feedback-error limit: "
                 f"J{joint}={math.degrees(largest_step):.3f} deg > "
-                f"{math.degrees(self._config.max_joint_step_rad):.3f} deg."
+                f"{math.degrees(permitted_error):.3f} deg."
             )
         return target
 
@@ -283,7 +306,12 @@ class D3RightArmSafetyAdapter:
                 f"duration must be at least {self._config.minimum_move_duration_s:.1f} seconds."
             )
         before = self.read_snapshot()
-        target = self._validate_target(target_rad, before)
+        position_error_limit = self._config.max_position_target_error_rad
+        target = self._validate_target(
+            target_rad,
+            before,
+            max_feedback_error_rad=position_error_limit,
+        )
         self.validate_workspace_target(target)
         self._log("right_move_joint_requested", target_rad=target, duration_s=duration_s)
         result = self._client.move_right_joint(list(target), duration_s, True)

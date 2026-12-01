@@ -136,6 +136,21 @@ class D3RightArmSafetyAdapterTest(unittest.TestCase):
             self.adapter.move_joint([0.06] + [0.0] * 6, duration_s=3.0)
         self.assertFalse(any(name == "move_right_joint" for name, _ in self.client.calls))
 
+    def test_position_target_can_use_its_own_feedback_window(self) -> None:
+        adapter = D3RightArmSafetyAdapter(
+            self.client,
+            RightArmSafetyConfig(
+                max_joint_step_rad=0.05,
+                max_position_target_error_rad=0.6,
+                minimum_move_duration_s=3.0,
+            ),
+        )
+        adapter.arm_motion()
+        adapter.move_joint([0.5] + [0.0] * 6, duration_s=3.0)
+
+        move_calls = [payload for name, payload in self.client.calls if name == "move_right_joint"]
+        self.assertEqual(move_calls, [([0.5] + [0.0] * 6, 3.0, True)])
+
     def test_tracking_is_disabled_by_default(self) -> None:
         self.adapter.arm_motion()
         with self.assertRaisesRegex(SafetyViolation, "tracking is disabled"):
