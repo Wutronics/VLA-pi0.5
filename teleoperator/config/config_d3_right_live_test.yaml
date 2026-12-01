@@ -118,6 +118,25 @@ robot:
     # compensate for their smaller exoskeleton travel; other joints remain 1:1.
     gain: [1.5, 1.0, 1.0, 1.5, 1.0, 1.0, 1.0]
 
+  # Offline-tested Cartesian candidate. It is intentionally disconnected
+  # from set_joint_target(): enabling it here does not authorize live motion.
+  # Five interpolation steps emulate the 50 Hz control stream from the ~9 Hz
+  # read-only calibration logs and prevent IK branch jumps.
+  cartesian_mapping_candidate:
+    control_enabled: false
+    translation_gain: 0.7
+    orientation_gain: 0.5
+    shoulder_to_robot_rotation:
+      - [1, 0, 0]
+      - [0, 1, 0]
+      - [0, 0, 1]
+    replay_interpolation_steps: 5
+    acceptance:
+      minimum_ik_success_rate: 1.0
+      maximum_joint_step_deg: 6.0
+      maximum_position_reconstruction_error_m: 0.035
+      maximum_orientation_reconstruction_error_deg: 2.0
+
 BTN_L_WHITE: 3
 BTN_L_BLUE: 2
 # B2 on the right hand has index 6 in L_B0..L_B3,R_B0..R_B3.
@@ -128,6 +147,18 @@ exo:
   baudrate: 2000000
   red_button_mask: 0x0002
   clip_actions: false
+  # 2026-12-01 operator measurements, joint-center to joint-center. This
+  # geometry is available to the offline Cartesian analyzer only. The
+  # encoder zero/sign/axis frame is not yet validated, so live Cartesian
+  # control remains disabled even though the three lengths are known.
+  kinematics:
+    upper_arm_m: 0.315
+    forearm_m: 0.230
+    handle_offset_m: 0.065
+    joint_axes: [y, x, z, y, z, y, x]
+    encoder_zero_rad: [0, 0, 0, 0, 0, 0, 0]
+    joint_sign: [1, 1, 1, 1, 1, 1, 1]
+    encoder_frame_verified: false
   sign_flip_left: [1, 1, 1, 1, 1, 1, 1]
   sign_flip_right: [1, 1, 1, 1, 1, 1, 1]
   zero_offsets_left: [2, 1.57, 0, -1.57, 0, 0, 0]

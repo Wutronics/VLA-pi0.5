@@ -66,6 +66,38 @@ done
 IMU 四元数的分量顺序及 `extra` IMU 的安装位置尚未由厂商文档确认，因此当前只记录
 原始值，严禁直接用于控制。
 
+## 外骨骼 FK 候选模型
+
+现场测量的右臂尺寸为：上臂 `315 mm`、前臂 `230 mm`、腕部旋转中心到
+把手中心 `65 mm`，总直线臂展为 `610 mm`。这些参数记录在
+`config_d3_right_live_test.yaml` 的 `exo.kinematics` 中。
+
+运行以下命令可对已有七组日志进行纯离线 FK 分析：
+
+```bash
+/home/ubuntu/miniconda3/envs/lerobot/bin/python \
+  scripts/evaluate/d3_exoskeleton_fk_report.py \
+  --output artifacts/calibration/d3-exoskeleton-fk-report.json
+```
+
+该模型目前**不得用于真机控制**。长度已经实测，但编码器机械零位、七个轴的
+正方向以及腕部轴定义仍未完成静态验证，配置中的
+`encoder_frame_verified: false` 是有意设置的安全门。下一步只需完成一次已知
+姿态静态标定，不需要重复 X/Y/Z/RX/RY/RZ 六组动态采集。
+
+FK 主轴检查通过后，在安装了 D3 MuJoCo 的 `.venv-sim` 中运行 IK 连续性回放：
+
+```bash
+/home/ubuntu/wt/.venv-sim/bin/python \
+  scripts/evaluate/d3_cartesian_fk_ik_replay.py
+```
+
+当前候选参数为平移 `0.7x`、旋转 `0.5x`，每个约 9 Hz 的日志采样点插入 5 个
+小步以模拟 50 Hz 实时控制。验收要求是六组轨迹 IK 成功率均为 100%，相邻小步
+最大关节变化不超过 6°，且 FK 重建误差满足配置阈值。通过该离线门槛仍不等于允许
+真机运行；`control_enabled` 与 `encoder_frame_verified` 必须继续保持 `false`，
+直到静态轴向验证完成。
+
 ## 第二阶段验收顺序
 
 1. 检查静止段漂移、Dashboard 采样率和 IMU 是否真实更新。
