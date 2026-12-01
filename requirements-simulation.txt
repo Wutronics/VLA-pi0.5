@@ -3,3 +3,5 @@ mujoco==3.2.3
 numpy==1.24.4
 # Simulation/evaluation scripts load the same YAML profiles as teleoperation.
 PyYAML==6.0.2
+# Required only when the simulator reads the physical Qnbot over USB.
+pyserial==3.5

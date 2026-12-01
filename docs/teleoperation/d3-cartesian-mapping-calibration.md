@@ -98,6 +98,34 @@ FK 主轴检查通过后，在安装了 D3 MuJoCo 的 `.venv-sim` 中运行 IK �
 真机运行；`control_enabled` 与 `encoder_frame_verified` 必须继续保持 `false`，
 直到静态轴向验证完成。
 
+## 实时 MuJoCo 方向验证
+
+在真机保持待机的情况下运行：
+
+```bash
+cd /home/ubuntu/wt
+.venv-sim/bin/python \
+  scripts/simulation/d3_cartesian_exoskeleton_visualizer.py \
+  --config teleoperator/config/config_d3_right_live_test.yaml
+```
+
+该程序只打开外骨骼 USB 和 MuJoCo，明确不导入真机 SDK。按任意一侧红键捕获当前
+参考并开始跟随，再按一次暂停。终端持续显示候选目标相对捕获点的
+`[X, Y, Z] mm`、仿真跟踪误差和累计 IK 失败数。
+
+依次做小幅动作并观察：前后主要改变 X，左右主要改变 Y，上下主要改变 Z；手腕
+旋转时应以姿态变化为主。任一方向相反、机械臂突然换解、IK 失败数增长，立即按
+红键暂停并保留 `artifacts/calibration/d3-cartesian-sim-*.jsonl`。蓝键在此程序中
+没有录制作用。
+
+无外骨骼时可执行安全冒烟测试：
+
+```bash
+.venv-sim/bin/python \
+  scripts/simulation/d3_cartesian_exoskeleton_visualizer.py \
+  --synthetic --no-render --duration-s 2
+```
+
 ## 第二阶段验收顺序
 
 1. 检查静止段漂移、Dashboard 采样率和 IMU 是否真实更新。
