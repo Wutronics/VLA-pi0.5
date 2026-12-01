@@ -84,7 +84,10 @@ robot:
     min_opening_m: 0.0
     max_opening_m: 0.077
     max_delta_m: 0.060
-    force_n: 3.0
+    # The delivered SDK defines tau as N for this linear gripper. The 15 N
+    # command and ceiling are an explicitly approved setting for this unit.
+    force_n: 15.0
+    max_force_n: 15.0
     min_command_delta_m: 0.0005
     min_command_interval_s: 0.10
     close_on_trigger: true

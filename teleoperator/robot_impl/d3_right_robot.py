@@ -276,6 +276,7 @@ class D3RightArmController(BaseRobotController):
         self._gripper_max_m = float(gripper.get("max_opening_m", 0.077))
         self._gripper_max_delta_m = float(gripper.get("max_delta_m", 0.060))
         self._gripper_force_n = float(gripper.get("force_n", 3.0))
+        self._gripper_max_force_n = float(gripper.get("max_force_n", 10.0))
         self._gripper_min_delta_m = float(gripper.get("min_command_delta_m", 0.0005))
         self._gripper_min_interval_s = float(gripper.get("min_command_interval_s", 0.10))
         self._gripper_close_on_trigger = bool(gripper.get("close_on_trigger", True))
@@ -288,8 +289,10 @@ class D3RightArmController(BaseRobotController):
                 raise ValueError("gripper opening bounds must be within [0, 0.077] m")
             if not 0.0 < self._gripper_max_delta_m <= self._gripper_max_m - self._gripper_min_m:
                 raise ValueError("gripper max_delta_m must fit within opening bounds")
-            if not 0.0 < self._gripper_force_n <= 10.0:
-                raise ValueError("gripper force_n must be within (0, 10]")
+            if not 0.0 < self._gripper_force_n <= self._gripper_max_force_n:
+                raise ValueError("gripper force_n must be within (0, max_force_n]")
+            if not math.isfinite(self._gripper_max_force_n) or self._gripper_max_force_n <= 0.0:
+                raise ValueError("gripper max_force_n must be finite and positive")
             if self._gripper_min_delta_m < 0.0 or self._gripper_min_interval_s <= 0.0:
                 raise ValueError("gripper command thresholds must be non-negative/positive")
         self._gripper_reference_input: float | None = None
@@ -340,6 +343,7 @@ class D3RightArmController(BaseRobotController):
                 self.cfg.get("tracking_status_interval_ms", 200)
             ) / 1000.0,
             global_task_stop_verified=True,
+            max_gripper_force_n=self._gripper_max_force_n,
             min_flange_x_m=self._min_flange_x_m,
             flange_tool_index=self._flange_tool_index,
             log_path=Path(self.cfg.get("command_log_path", "artifacts/evaluation/d3-teleop.jsonl")),

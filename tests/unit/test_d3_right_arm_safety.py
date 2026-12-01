@@ -245,6 +245,16 @@ class D3RightArmSafetyAdapterTest(unittest.TestCase):
         calls = [payload for name, payload in self.client.calls if name == "set_right_gripper"]
         self.assertEqual(calls, [(0.03, 3.0)])
 
+    def test_gripper_force_ceiling_is_configurable(self) -> None:
+        adapter = D3RightArmSafetyAdapter(
+            self.client,
+            RightArmSafetyConfig(max_gripper_force_n=15.0),
+        )
+        adapter.arm_motion()
+        self.assertEqual(adapter.set_right_gripper(0.03, force_n=15.0), 0.03)
+        with self.assertRaisesRegex(SafetyViolation, "15] N"):
+            adapter.set_right_gripper(0.03, force_n=15.1)
+
 
 if __name__ == "__main__":
     unittest.main()

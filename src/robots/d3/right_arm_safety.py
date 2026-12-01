@@ -59,6 +59,10 @@ class RightArmSafetyConfig:
     stale_command_timeout_s: float = 0.25
     tracking_status_interval_s: float = 0.2
     global_task_stop_verified: bool = False
+    # The delivered SDK documents ``tau`` as force in N for a linear gripper,
+    # but provides no software-side maximum.  Keep a per-session explicit
+    # ceiling instead of assuming the legacy SDK default (10 N) is a limit.
+    max_gripper_force_n: float = 10.0
     # D3 base frame: +X is forward.  ``None`` leaves the Cartesian guard
     # disabled; any finite value rejects a target whose right-wrist flange is
     # behind that plane.  Tool 0 deliberately means the wrist flange rather
@@ -118,6 +122,11 @@ class D3RightArmSafetyAdapter:
     def __init__(self, client: D3Client, config: RightArmSafetyConfig | None = None):
         self._client = client
         self._config = config or RightArmSafetyConfig()
+        if (
+            not math.isfinite(self._config.max_gripper_force_n)
+            or self._config.max_gripper_force_n <= 0
+        ):
+            raise ValueError("max_gripper_force_n must be finite and positive")
         self._motion_armed = False
         self._tracking_active = False
         self._last_tracking_command_monotonic: float | None = None
@@ -406,8 +415,11 @@ class D3RightArmSafetyAdapter:
             raise SafetyViolation("right gripper command contains NaN or infinity.")
         if opening_m < 0.0 or opening_m > 0.077:
             raise SafetyViolation("right gripper opening must be within [0, 0.077] m.")
-        if force_n <= 0.0 or force_n > 10.0:
-            raise SafetyViolation("right gripper force must be within (0, 10] N.")
+        if force_n <= 0.0 or force_n > self._config.max_gripper_force_n:
+            raise SafetyViolation(
+                "right gripper force must be within (0, "
+                f"{self._config.max_gripper_force_n:g}] N."
+            )
         self.read_right_gripper()
         result = self._client.set_right_gripper(float(opening_m), float(force_n))
         if result != 1:
