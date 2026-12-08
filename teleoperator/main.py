@@ -10,6 +10,7 @@ import argparse
 from collections import deque
 from datetime import datetime
 import shutil
+import signal
 import time
 import threading
 from pathlib import Path
@@ -893,6 +894,10 @@ class ExoTeleopRecorder:
 
 
 if __name__ == "__main__":
+    def _save_and_exit_on_term(_signum, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _save_and_exit_on_term)
     parser = argparse.ArgumentParser(description="外骨骼遥操作与 LeRobot 数据录制")
     parser.add_argument("--config", default="config/config.yaml")
     args = parser.parse_args()
