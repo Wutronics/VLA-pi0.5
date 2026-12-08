@@ -73,9 +73,12 @@ function render(payload) {
 
   renderCameras(payload.cameras);
   const robot = payload.robot || {};
-  const healthy = robot.connection === 'connected' && !robot.error;
+  const workspaceHold = Boolean(robot.recoverable_target_hold);
+  const healthy = robot.connection === 'connected' && !robot.error && !workspaceHold;
   const rightStatus = robot.right_status || {};
-  const robotLabel = healthy
+  const robotLabel = workspaceHold
+    ? 'D3 工作区禁区拦截 · 保持最后安全位置'
+    : healthy
     ? `D3 已连接 · 伺服${rightStatus.servo === 1 ? '已使能' : '未知'} · ${rightStatus.fsm_state || '模式未知'}`
     : (robot.error || (robot.connection === 'dry_run' ? 'DRY RUN' : 'D3 未连接'));
   setBadge(el('robot-health'), robotLabel, healthy);

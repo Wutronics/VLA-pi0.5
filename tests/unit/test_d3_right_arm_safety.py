@@ -5,9 +5,11 @@ import unittest
 from pathlib import Path
 
 from src.robots.d3 import (
+    D3TableCollisionGuard,
     D3RightArmSafetyAdapter,
     RightArmSafetyConfig,
     SafetyViolation,
+    TableCollisionConfig,
 )
 
 
@@ -60,6 +62,22 @@ class _FakeD3Client:
         quat_pose.extend([-float(jnt_value[0]), -0.202, 0.0, 0.0, 0.0, 0.0, 1.0])
         return 1
 
+    def inverse_kine_right(
+        self,
+        tool_index: int,
+        quat_pose: list[float],
+        ref_joint: list[float],
+        jnt_value: list[float],
+    ) -> int:
+        self.calls.append(
+            (
+                "inverse_kine_right",
+                (tool_index, quat_pose.copy(), ref_joint.copy()),
+            )
+        )
+        jnt_value.extend(ref_joint)
+        return 1
+
     def move_right_joint(self, targets: list[float], desire_time: float, is_sync: bool) -> int:
         self.calls.append(("move_right_joint", (targets, desire_time, is_sync)))
         self.right_position = targets.copy()
@@ -104,6 +122,17 @@ class D3RightArmSafetyAdapterTest(unittest.TestCase):
 
     def test_constructor_has_no_sdk_side_effect(self) -> None:
         self.assertEqual(self.client.calls, [])
+
+    def test_fk_and_reference_seeded_ik_are_computational_only(self) -> None:
+        pose = self.adapter.forward_kinematics_right([0.0] * 7)
+        solved = self.adapter.inverse_kinematics_right(pose, [0.0] * 7)
+
+        self.assertEqual(len(pose), 7)
+        self.assertEqual(solved, (0.0,) * 7)
+        call_names = [name for name, _ in self.client.calls]
+        self.assertEqual(call_names, ["forward_kine_right", "inverse_kine_right"])
+        self.assertNotIn("move_right_joint", call_names)
+        self.assertNotIn("track_right_joint", call_names)
 
     def test_move_requires_explicit_preflight_and_arm(self) -> None:
         with self.assertRaisesRegex(SafetyViolation, "motion is not armed"):
@@ -283,6 +312,29 @@ class D3RightArmSafetyAdapterTest(unittest.TestCase):
         adapter.arm_motion()
         adapter.track_joint([-0.04] + [0.0] * 6)
         self.assertTrue(any(name == "track_right_joint" for name, _ in self.client.calls))
+
+    def test_table_guard_rejects_full_arm_collision_before_tracking(self) -> None:
+        table_guard = D3TableCollisionGuard(
+            TableCollisionConfig(
+                near_x_m=0.29578,
+                top_z_m=-0.43940,
+                safety_margin_m=0.020,
+                path_samples=5,
+            )
+        )
+        adapter = D3RightArmSafetyAdapter(
+            self.client,
+            RightArmSafetyConfig(
+                tracking_enabled=True,
+                global_task_stop_verified=True,
+                max_joint_step_rad=1.0,
+                table_collision_guard=table_guard,
+            ),
+        )
+        adapter.arm_motion()
+        with self.assertRaisesRegex(SafetyViolation, "inflated table block"):
+            adapter.track_joint([-0.8] + [0.0] * 6)
+        self.assertFalse(any(name == "track_right_joint" for name, _ in self.client.calls))
 
     def test_gripper_requires_arm_preflight_then_uses_right_endpoint_only(self) -> None:
         with self.assertRaisesRegex(SafetyViolation, "motion is not armed"):

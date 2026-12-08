@@ -66,11 +66,25 @@ done
 IMU 四元数的分量顺序及 `extra` IMU 的安装位置尚未由厂商文档确认，因此当前只记录
 原始值，严禁直接用于控制。
 
-## 外骨骼 FK 候选模型
+## 外骨骼 FK 模型与实测伸缩量
 
-现场测量的右臂尺寸为：上臂 `315 mm`、前臂 `230 mm`、腕部旋转中心到
-把手中心 `65 mm`，总直线臂展为 `610 mm`。这些参数记录在
-`config_d3_right_live_test.yaml` 的 `exo.kinematics` 中。
+外骨骼已由 SDK 的 `device_type=0x0101` 确认为 Qnbot Exo Std。FK 采用厂商公开
+`qnbot-exo-std-demo` Xacro 中的右臂安装变换、7 个关节原点、局部转轴和把手固定
+变换，不再使用三段共线机械臂近似。现场在 2026-12-07 测得两处伸缩机构均比
+最小刻度长 `12 mm`，因此配置为：
+
+```yaml
+exo:
+  kinematics:
+    model: qnbot_exo_std_official
+    upper_arm_extension_m: 0.012
+    forearm_extension_m: 0.012
+```
+
+这两个值分别加在厂商模型的 J3→J4 与 J5→J6 结构段上；不会替换关节间其他
+非共线偏置。原始外骨骼编码器角由 Dashboard 的 `right_joint_raw_rad` 单独发布，
+FK 不再误用已经施加机器人零偏和符号映射的 `right_action_rad`。历史探针日志没有
+原始字段时，离线脚本会按当时配置逆变换回原始编码器坐标。
 
 运行以下命令可对已有七组日志进行纯离线 FK 分析：
 
@@ -80,10 +94,23 @@ IMU 四元数的分量顺序及 `extra` IMU 的安装位置尚未由厂商文档
   --output artifacts/calibration/d3-exoskeleton-fk-report.json
 ```
 
-该模型目前**不得用于真机控制**。长度已经实测，但编码器机械零位、七个轴的
-正方向以及腕部轴定义仍未完成静态验证，配置中的
-`encoder_frame_verified: false` 是有意设置的安全门。下一步只需完成一次已知
-姿态静态标定，不需要重复 X/Y/Z/RX/RY/RZ 六组动态采集。
+厂商关节轴和几何已经进入模型，但编码器机械零位/符号以及外骨骼躯干坐标系到
+D3 基坐标系的拟合仍需验证。因此该模型目前**不得用于真机控制**，配置中的
+`encoder_frame_verified: false` 和 `control_enabled: false` 是有意保留的双重
+安全门。
+
+已有六组探针可用下面的纯离线命令拟合两个基坐标系之间的 proper rotation：
+
+```bash
+/home/ubuntu/miniconda3/envs/lerobot/bin/python \
+  scripts/evaluate/d3_exo_frame_alignment.py \
+  --output artifacts/calibration/d3-exo-frame-alignment.json
+```
+
+脚本分别对 X/Y/Z 位移和 RX/RY/RZ 旋转向量做 PCA，再通过 Kabsch 投影到最近的
+正交旋转矩阵。当前结果已经写入 `shoulder_to_robot_rotation`，但旧 `rx` 试验的
+带符号相关系数只有约 `0.325`，应在下一轮用更纯净的腕部绕 X 往返动作重采并
+重新拟合；这也是暂不开放真机笛卡尔控制的主要原因。
 
 FK 主轴检查通过后，在安装了 D3 MuJoCo 的 `.venv-sim` 中运行 IK 连续性回放：
 
@@ -92,11 +119,17 @@ FK 主轴检查通过后，在安装了 D3 MuJoCo 的 `.venv-sim` 中运行 IK �
   scripts/evaluate/d3_cartesian_fk_ik_replay.py
 ```
 
-当前候选参数为平移 `0.7x`、旋转 `0.5x`，每个约 9 Hz 的日志采样点插入 5 个
+当前候选参数为平移 `0.7x`、旋转 `0.45x`，每个约 9 Hz 的日志采样点插入 6 个
 小步以模拟 50 Hz 实时控制。验收要求是六组轨迹 IK 成功率均为 100%，相邻小步
 最大关节变化不超过 6°，且 FK 重建误差满足配置阈值。通过该离线门槛仍不等于允许
 真机运行；`control_enabled` 与 `encoder_frame_verified` 必须继续保持 `false`，
-直到静态轴向验证完成。
+直到静态轴向验证和重新采集的 RX 试验都通过。
+
+2026-12-07 的离线回放结果：六组轨迹共 `3270` 次 IK 全部成功，最大相邻关节
+步长 `5.912°`，最大位置重建误差约 `20.0 mm`，最大姿态重建误差约 `1.145°`，
+全部满足当前验收阈值。结果保存在
+`artifacts/calibration/d3-cartesian-fk-ik-replay.json`；该文件是本地生成物，不进入
+训练数据。
 
 ## 实时 MuJoCo 方向验证
 

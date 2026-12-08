@@ -1,29 +1,56 @@
-"""Configurable 7-DoF kinematic candidate for the Qnbot right arm.
+"""Qnbot Exo Std right-arm kinematics and Cartesian retargeting.
 
-The public Qnbot protocol exposes seven encoder values but does not ship the
-device-specific encoder zero, axis direction, or a URDF with this project.
-Consequently this module deliberately separates measured link geometry from
-the still-unverified encoder frame. It is safe for offline analysis; callers
-must not use it for live Cartesian control until ``encoder_frame_verified`` is
-true in the site configuration and the frame has been validated in simulation.
+The chain below is transcribed from Qnbot's public ``qnbot-exo-std-demo``
+Xacro instead of approximating the wearable as three collinear links.  The
+official model contains non-coincident shoulder, elbow, and wrist axes plus a
+fixed right-arm mount transform.  Site configuration only supplies the two
+telescopic extensions and encoder calibration.
 
-The default semantic chain follows the labels supplied with the exoskeleton
-code: shoulder_pitch(Y), shoulder_roll(X), shoulder_yaw(Z), upper arm,
-elbow_flex(Y), forearm, forearm_roll(Z), wrist_flex(Y), wrist_deviation(X),
-then the handle offset. All axes are local/body-fixed axes. The neutral arm
-points along local -Z. Lengths and positions use metres; angles use radians.
+Lengths and positions use metres; angles use radians.  The forward pose is
+expressed in the exoskeleton torso/base frame.  Live robot motion remains
+gated separately by ``encoder_frame_verified`` and ``control_enabled``.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Iterable, Mapping, Sequence
+from typing import Iterable, Mapping
 
 import numpy as np
 
 
-DEFAULT_JOINT_AXES = ("y", "x", "z", "y", "z", "y", "x")
+# Qnbot Exo Std nominal right-arm model, copied from the vendor Xacro:
+# https://github.com/Qnbot-QinengRobotics/qnbot-exo-std-demo
+# Joint origins are parent-link to child-joint translations at the minimum
+# telescopic setting.  Extensions are applied to J3->J4 (+Z) and J5->J6 (+Y).
+EXO_STD_RIGHT_MOUNT_ORIGIN_M = np.array([0.0, -0.147, 0.0], dtype=np.float64)
+EXO_STD_RIGHT_MOUNT_RPY_RAD = (math.pi / 2.0, 0.0, 0.0)
+EXO_STD_RIGHT_JOINT_ORIGINS_M = np.array(
+    [
+        [0.000072, -0.000051, 0.024300],
+        [0.0, -0.011000, 0.094500],
+        [0.0, 0.011000, 0.057300],
+        [0.011000, 0.0, 0.282000],
+        [-0.011000, 0.066900, 0.035000],
+        [-0.011000, 0.194400, 0.0],
+        [0.011000, 0.0, -0.052300],
+    ],
+    dtype=np.float64,
+)
+EXO_STD_RIGHT_JOINT_AXES = np.array(
+    [
+        [0.0, 0.0, 1.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 0.0, -1.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ],
+    dtype=np.float64,
+)
+EXO_STD_RIGHT_HANDLER_ORIGIN_M = np.array([0.0, 0.070000, 0.052300])
 
 
 def _vector(values: Iterable[float], length: int, label: str) -> np.ndarray:
@@ -52,6 +79,28 @@ def _rotation(axis: str, angle: float) -> np.ndarray:
             dtype=np.float64,
         )
     raise ValueError(f"unsupported joint axis {axis!r}; expected x, y, or z")
+
+
+def _axis_angle_rotation(axis_xyz: Iterable[float], angle: float) -> np.ndarray:
+    """Return a Rodrigues rotation for a finite unit axis."""
+    axis = _vector(axis_xyz, 3, "joint axis")
+    norm = float(np.linalg.norm(axis))
+    if not math.isclose(norm, 1.0, rel_tol=0.0, abs_tol=1e-9):
+        raise ValueError("joint axis must be a unit vector")
+    x, y, z = axis
+    skew = np.array(
+        [[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]], dtype=np.float64
+    )
+    return (
+        np.eye(3, dtype=np.float64)
+        + math.sin(angle) * skew
+        + (1.0 - math.cos(angle)) * (skew @ skew)
+    )
+
+
+def _rpy_rotation(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    """URDF fixed-axis RPY rotation (Rz(yaw) @ Ry(pitch) @ Rx(roll))."""
+    return _rotation("z", yaw) @ _rotation("y", pitch) @ _rotation("x", roll)
 
 
 def matrix_to_quaternion_xyzw(matrix: np.ndarray) -> np.ndarray:
@@ -182,48 +231,55 @@ def rotation_matrix_power(matrix: np.ndarray, gain: float) -> np.ndarray:
 
 @dataclass(frozen=True)
 class RightArmGeometry:
-    """Measured right-arm link geometry and candidate encoder frame."""
+    """Official Exo Std geometry plus site-specific telescopic extension."""
 
-    upper_arm_m: float
-    forearm_m: float
-    handle_offset_m: float
+    upper_arm_extension_m: float = 0.0
+    forearm_extension_m: float = 0.0
     encoder_zero_rad: tuple[float, ...] = (0.0,) * 7
     joint_sign: tuple[float, ...] = (1.0,) * 7
-    joint_axes: tuple[str, ...] = DEFAULT_JOINT_AXES
     encoder_frame_verified: bool = False
 
     def __post_init__(self) -> None:
-        for name in ("upper_arm_m", "forearm_m", "handle_offset_m"):
+        for name in ("upper_arm_extension_m", "forearm_extension_m"):
             value = float(getattr(self, name))
-            if not math.isfinite(value) or value <= 0.0:
-                raise ValueError(f"{name} must be finite and positive")
+            if not math.isfinite(value) or value < 0.0 or value > 0.25:
+                raise ValueError(f"{name} must be finite and in [0, 0.25] m")
         zero = _vector(self.encoder_zero_rad, 7, "encoder_zero_rad")
         sign = _vector(self.joint_sign, 7, "joint_sign")
         if not np.isin(sign, (-1.0, 1.0)).all():
             raise ValueError("joint_sign values must be +1 or -1")
-        axes = tuple(str(axis).lower() for axis in self.joint_axes)
-        if len(axes) != 7 or any(axis not in ("x", "y", "z") for axis in axes):
-            raise ValueError("joint_axes must contain seven x/y/z axis labels")
         object.__setattr__(self, "encoder_zero_rad", tuple(zero.tolist()))
         object.__setattr__(self, "joint_sign", tuple(sign.tolist()))
-        object.__setattr__(self, "joint_axes", axes)
+
+    @property
+    def joint_origins_m(self) -> np.ndarray:
+        origins = EXO_STD_RIGHT_JOINT_ORIGINS_M.copy()
+        origins[3, 2] += self.upper_arm_extension_m
+        origins[5, 1] += self.forearm_extension_m
+        return origins
+
+    @property
+    def nominal_upper_arm_m(self) -> float:
+        return 0.282 + self.upper_arm_extension_m
+
+    @property
+    def nominal_forearm_m(self) -> float:
+        return 0.1944 + self.forearm_extension_m
 
     @classmethod
     def from_config(cls, config: Mapping[str, object]) -> "RightArmGeometry":
         """Build geometry from an ``exo.kinematics`` YAML mapping."""
         return cls(
-            upper_arm_m=float(config["upper_arm_m"]),
-            forearm_m=float(config["forearm_m"]),
-            handle_offset_m=float(config["handle_offset_m"]),
+            upper_arm_extension_m=float(config["upper_arm_extension_m"]),
+            forearm_extension_m=float(config["forearm_extension_m"]),
             encoder_zero_rad=tuple(config.get("encoder_zero_rad", (0.0,) * 7)),
             joint_sign=tuple(config.get("joint_sign", (1.0,) * 7)),
-            joint_axes=tuple(config.get("joint_axes", DEFAULT_JOINT_AXES)),
             encoder_frame_verified=bool(config.get("encoder_frame_verified", False)),
         )
 
 
 class QnbotRightArmKinematics:
-    """Forward kinematics for the measured Qnbot right-arm geometry."""
+    """Forward kinematics for the official Exo Std right-arm chain."""
 
     def __init__(self, geometry: RightArmGeometry):
         self.geometry = geometry
@@ -238,23 +294,16 @@ class QnbotRightArmKinematics:
     def forward_matrix(
         self, encoder_joint_rad: Iterable[float]
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Return handle-center position and orientation in the shoulder frame."""
+        """Return handle pose in the exoskeleton torso/base frame."""
         joint = self.calibrated_joint_rad(encoder_joint_rad)
-        axes: Sequence[str] = self.geometry.joint_axes
-        rotation = np.eye(3, dtype=np.float64)
-        position = np.zeros(3, dtype=np.float64)
-        link_axis = np.array([0.0, 0.0, -1.0], dtype=np.float64)
-
-        for index in range(3):
-            rotation = rotation @ _rotation(axes[index], float(joint[index]))
-        position += rotation @ (link_axis * self.geometry.upper_arm_m)
-
-        rotation = rotation @ _rotation(axes[3], float(joint[3]))
-        position += rotation @ (link_axis * self.geometry.forearm_m)
-
-        for index in range(4, 7):
-            rotation = rotation @ _rotation(axes[index], float(joint[index]))
-        position += rotation @ (link_axis * self.geometry.handle_offset_m)
+        rotation = _rpy_rotation(*EXO_STD_RIGHT_MOUNT_RPY_RAD)
+        position = EXO_STD_RIGHT_MOUNT_ORIGIN_M.copy()
+        for origin, axis, angle in zip(
+            self.geometry.joint_origins_m, EXO_STD_RIGHT_JOINT_AXES, joint
+        ):
+            position += rotation @ origin
+            rotation = rotation @ _axis_angle_rotation(axis, float(angle))
+        position += rotation @ EXO_STD_RIGHT_HANDLER_ORIGIN_M
         return position, rotation
 
     def forward_pose(self, encoder_joint_rad: Iterable[float]) -> np.ndarray:

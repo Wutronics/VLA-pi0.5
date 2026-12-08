@@ -146,6 +146,15 @@ class ExoReader:
         if snap is None:
             return None
 
+        # Preserve vendor encoder coordinates for URDF forward kinematics.
+        # ``action`` below has legacy robot-mapping offsets/signs applied and
+        # must not be used as an Exo Std model input.
+        # The Qnbot transport carries eight encoder channels per side, while
+        # the articulated arm model and robot mapping use joints 0..6.  Keep
+        # the auxiliary eighth channel out of Cartesian FK inputs.
+        raw_left = np.asarray(snap.arm_joint_left_rad[:7], dtype=np.float32)
+        raw_right = np.asarray(snap.arm_joint_right_rad[:7], dtype=np.float32)
+
         # action: 外骨骼 → 机器人
         left = np.array([
             (snap.arm_joint_left_rad[i] - self.ZERO_OFFSETS_LEFT[i]) * self.SIGN_FLIP_LEFT[i]
@@ -176,6 +185,8 @@ class ExoReader:
 
         return {
             "action": action,
+            "raw_left_joint_rad": raw_left,
+            "raw_right_joint_rad": raw_right,
             "joystick": joystick,
             "button": button,
             "red_button": red,

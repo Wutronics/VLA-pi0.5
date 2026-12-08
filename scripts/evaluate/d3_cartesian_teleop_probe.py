@@ -16,7 +16,7 @@ from pathlib import Path
 import statistics
 import time
 from typing import Any
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener
 
 
 DEFAULT_URL = "http://127.0.0.1:8765/api/status"
@@ -34,7 +34,8 @@ def extract_sample(payload: dict[str, Any], label: str) -> dict[str, Any] | None
     exo = payload.get("exoskeleton") or {}
     robot = payload.get("robot") or {}
     status = robot.get("right_status") or {}
-    exo_joint = _finite_vector(exo.get("right_action_rad"), 7)
+    exo_joint = _finite_vector(exo.get("right_joint_raw_rad"), 7)
+    exo_action = _finite_vector(exo.get("right_action_rad"), 7)
     command = _finite_vector(robot.get("command_joint_rad"), 7)
     feedback = _finite_vector(robot.get("feedback_joint_rad"), 7)
     cart_pose = _finite_vector(status.get("pose"), 7)
@@ -54,7 +55,9 @@ def extract_sample(payload: dict[str, Any], label: str) -> dict[str, Any] | None
         "collection_state": (payload.get("collection") or {}).get("state"),
         "exo_source_timestamp_s": exo.get("source_timestamp_s"),
         "exo_telemetry_format_version": exo.get("telemetry_format_version"),
+        "exo_joint_space": "qnbot_raw_encoder",
         "exo_right_joint_rad": exo_joint,
+        "exo_right_action_rad": exo_action,
         "exo_torso_quat_raw": _finite_vector(exo.get("torso_quat_raw"), 4),
         "exo_extra_quat_raw": _finite_vector(exo.get("extra_quat_raw"), 4),
         "d3_command_joint_rad": command,
@@ -117,6 +120,18 @@ def main() -> int:
         raise SystemExit("--duration-s must be positive")
     if not math.isfinite(args.poll_hz) or args.poll_hz <= 0:
         raise SystemExit("--poll-hz must be positive")
+    # Local telemetry must never be routed through HTTP_PROXY.  Several lab
+    # machines use a loopback proxy on :7890; urllib otherwise sends this
+    # 127.0.0.1 request to that proxy and reports misleading timeouts.
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(args.url, timeout=1.0) as response:
+            json.load(response)
+    except Exception as exc:
+        raise SystemExit(
+            f"dashboard is unavailable at {args.url}: {exc}. Start "
+            "scripts/collect/run_d3_right_dashboard.sh first."
+        ) from exc
     output = args.output or Path(
         "artifacts/calibration/"
         f"d3-cartesian-{args.label}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.jsonl"
@@ -130,7 +145,7 @@ def main() -> int:
         while time.monotonic() < deadline:
             started = time.monotonic()
             try:
-                with urlopen(args.url, timeout=min(1.0, period * 4.0)) as response:
+                with opener.open(args.url, timeout=min(1.0, period * 4.0)) as response:
                     payload = json.load(response)
                 row = extract_sample(payload, args.label)
                 if row is not None and row["published_at_unix_s"] != last_published:

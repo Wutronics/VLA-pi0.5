@@ -217,7 +217,15 @@ class ExoTeleopRecorder:
             self.exo.open()
             time.sleep(0.5)
             # self.robot_ctrl = RobotController()
-            self.robot_ctrl = create_robot_controller(self.config["robot"])
+            robot_cfg = dict(self.config["robot"])
+            # Cartesian D3 retargeting needs the official exoskeleton geometry,
+            # while legacy controllers continue to receive the same robot-only
+            # configuration they used before.
+            if robot_cfg.get("type") == "d3_right":
+                robot_cfg["exo_kinematics"] = dict(
+                    self.config.get("exo", {}).get("kinematics", {})
+                )
+            self.robot_ctrl = create_robot_controller(robot_cfg)
             self.robot_ctrl.open(10)
             if not self.robot_ctrl.requires_home:
                 self.state = self.State.HOME
@@ -371,10 +379,14 @@ class ExoTeleopRecorder:
         except OSError:
             free_disk_gb = None
         right_action = []
+        right_raw = []
         if exo_data is not None:
             action = exo_data.get("action")
             if action is not None and len(action) >= 14:
                 right_action = np.asarray(action[7:14], dtype=np.float64).tolist()
+            raw_right = exo_data.get("raw_right_joint_rad")
+            if raw_right is not None and len(raw_right) == 7:
+                right_raw = np.asarray(raw_right, dtype=np.float64).tolist()
         cameras = self.camera_broker.status() if self.camera_broker else {}
         payload = {
             "collection": {
@@ -394,6 +406,7 @@ class ExoTeleopRecorder:
             "exoskeleton": {
                 "connected": exo_data is not None,
                 "right_action_rad": right_action,
+                "right_joint_raw_rad": right_raw,
                 "red_button": bool(exo_data.get("red_button")) if exo_data else False,
                 # Raw calibration signals only.  Quaternion ordering and the
                 # physical location of the optional extra IMU must be
@@ -576,6 +589,10 @@ class ExoTeleopRecorder:
                         action = exo_data["action"]
                         left_target = action[:7].tolist()
                         right_target = action[7:].tolist()
+                        if getattr(self.robot_ctrl, "uses_raw_right_exoskeleton", False):
+                            right_target = np.asarray(
+                                exo_data["raw_right_joint_rad"], dtype=np.float64
+                            ).tolist()
                         if self.robot_ctrl.alignment_moves_robot:
                             print("[🔴] 平滑对齐初始姿态...")
                         else:
@@ -671,6 +688,10 @@ class ExoTeleopRecorder:
                     action = exo_data["action"]
                     left_target = action[:7].tolist()
                     right_target = action[7:].tolist()
+                    if getattr(self.robot_ctrl, "uses_raw_right_exoskeleton", False):
+                        right_target = np.asarray(
+                            exo_data["raw_right_joint_rad"], dtype=np.float64
+                        ).tolist()
                     self.robot_ctrl.set_joint_target(left_target, right_target, duration=2.0, frequency=100)
                     self.robot_ctrl.set_gripper_input(exo_data["joystick"])
 

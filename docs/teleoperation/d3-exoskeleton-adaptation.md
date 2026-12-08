@@ -7,6 +7,36 @@
 默认配置为 `dry_run: true`，可先验证外骨骼串口、按钮状态机、7 维数据 schema 和
 LeRobot 录制，而不连接机器人。
 
+## MuJoCo 可视化方向验证
+
+在授权真机连续跟随前，先用官方 D3 MuJoCo 模型直观看外骨骼映射。该入口只打开
+Qnbot 串口，不导入真机 `carm` SDK，也不连接 D3 控制器：
+
+```bash
+cd /home/ubuntu/wt
+/home/ubuntu/miniconda3/envs/lerobot/bin/python \
+  scripts/simulation/d3_exoskeleton_visualizer.py \
+  --config teleoperator/config/config_d3_right.yaml
+```
+
+MuJoCo 窗口出现后，保持舒适中立姿态并按左手红键捕获参考；缓慢活动右臂，确认虚拟
+右臂七个关节的方向均与人体动作一致。再次按红键暂停，`Ctrl+C` 或关闭窗口退出。
+诊断日志写入 `artifacts/calibration/d3-exo-sim-*.jsonl`，分别包含外骨骼原始角、参考
+增量、映射目标、限速命令和仿真反馈。候选 `sign` 只用于验证；在全部方向确认前保持
+`mapping_verified: false`。
+
+可视化默认以 50 Hz 更新，仿真专用限幅为 `90°/s`、`360°/s²`，并对外骨骼旋转
+编码器使用跨 `±π` 的最短角差。这些参数只用于观察映射方向，不会修改真机遥操作的
+保守限速配置。
+
+不连接外骨骼的合成自测命令：
+
+```bash
+/home/ubuntu/miniconda3/envs/lerobot/bin/python \
+  scripts/simulation/d3_exoskeleton_visualizer.py \
+  --synthetic --no-render --duration-s 2
+```
+
 ## 原程序的关键风险
 
 | 原行为 | 对 D3 的风险 | 适配处理 |

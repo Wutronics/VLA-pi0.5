@@ -11,6 +11,7 @@ class D3CartesianTeleopProbeTest(unittest.TestCase):
             "published_at_unix_s": 10.0,
             "collection": {"state": "TELEOP"},
             "exoskeleton": {
+                "right_joint_raw_rad": [0.2] * 7,
                 "right_action_rad": [0.1] * 7,
                 "source_timestamp_s": 9.9,
                 "telemetry_format_version": 3,
@@ -27,6 +28,9 @@ class D3CartesianTeleopProbeTest(unittest.TestCase):
         self.assertIsNotNone(sample)
         assert sample is not None
         self.assertEqual(sample["label"], "x")
+        self.assertEqual(sample["exo_joint_space"], "qnbot_raw_encoder")
+        self.assertEqual(sample["exo_right_joint_rad"], [0.2] * 7)
+        self.assertEqual(sample["exo_right_action_rad"], [0.1] * 7)
         self.assertEqual(sample["exo_telemetry_format_version"], 3)
         self.assertEqual(sample["d3_cart_pose_xyz_xyzw"][:3], [0.3, -0.2, -0.4])
 

@@ -32,16 +32,32 @@ def _shortest_delta(current: np.ndarray, previous: np.ndarray) -> np.ndarray:
     return (current - previous + math.pi) % (2.0 * math.pi) - math.pi
 
 
+def _raw_exo_joint(row: dict[str, Any], exo_config: dict[str, Any]) -> np.ndarray:
+    """Return vendor encoder coordinates, including legacy probe conversion."""
+    if row.get("exo_joint_space") == "qnbot_raw_encoder":
+        return np.asarray(row["exo_right_joint_rad"], dtype=np.float64)
+    action = np.asarray(
+        row.get("exo_right_action_rad", row["exo_right_joint_rad"]),
+        dtype=np.float64,
+    )
+    sign = np.asarray(exo_config["sign_flip_right"], dtype=np.float64)
+    offset = np.asarray(exo_config["zero_offsets_right"], dtype=np.float64)
+    return action / sign + offset
+
+
 def replay_trial(
     path: Path,
     sim: D3RightArmSim,
     model: QnbotRightArmKinematics,
     mapping: dict[str, Any],
+    exo_config: dict[str, Any],
 ) -> dict[str, Any]:
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
     if not rows:
         raise ValueError(f"{path} contains no samples")
-    exo = np.asarray([row["exo_right_joint_rad"] for row in rows], dtype=np.float64)
+    exo = np.asarray(
+        [_raw_exo_joint(row, exo_config) for row in rows], dtype=np.float64
+    )
     robot_reference_joint = np.asarray(rows[0]["d3_feedback_joint_rad"], dtype=np.float64)
     robot_reference_pose = np.asarray(
         sim.forward_kinematics(robot_reference_joint), dtype=np.float64
@@ -144,15 +160,19 @@ def main() -> int:
     geometry = RightArmGeometry.from_config(config["exo"]["kinematics"])
     model = QnbotRightArmKinematics(geometry)
     mapping = config["robot"]["cartesian_mapping_candidate"]
-    paths = [
+    candidates = [
         Path(path)
         for path in sorted(glob.glob(args.input_glob))
-        if "-idle-" not in Path(path).name
+        if "-idle-" not in Path(path).name and "-sim-" not in Path(path).name
     ]
+    paths = [path for path in candidates if path.stat().st_size > 0]
+    ignored_empty = [str(path) for path in candidates if path.stat().st_size == 0]
     if not paths:
         raise SystemExit(f"no motion logs matched {args.input_glob!r}")
     with D3RightArmSim(render=False, realtime=False) as sim:
-        trials = [replay_trial(path, sim, model, mapping) for path in paths]
+        trials = [
+            replay_trial(path, sim, model, mapping, config["exo"]) for path in paths
+        ]
     limits = mapping["acceptance"]
     for trial in trials:
         trial["accepted"] = _accepted(trial, limits)
@@ -164,6 +184,7 @@ def main() -> int:
         "orientation_gain": mapping["orientation_gain"],
         "interpolation_steps": mapping["replay_interpolation_steps"],
         "acceptance": limits,
+        "ignored_empty_files": ignored_empty,
         "all_trials_accepted": all(trial["accepted"] for trial in trials),
         "trials": trials,
     }

@@ -13,7 +13,7 @@ robot:
   global_task_stop_verified: true
 
   # 1:1 快速连续跟随；速度仍明显低于控制器的 180 deg/s 上限。
-  max_command_step_deg: 3.0
+  max_command_step_deg: 4.0
   # Feedback-lead governor. New increments are progressively reduced between
   # the soft and hard windows instead of repeatedly hitting one 10° clamp.
   # Faster distal joints receive a larger time-equivalent lead window.
@@ -22,8 +22,8 @@ robot:
   # Per-joint limits: the two wrist joints may follow faster while the heavy
   # shoulder/elbow joints remain conservative. All values stay below the
   # controller's configured 180 deg/s joint-speed ceiling.
-  max_velocity_deg_s: [60, 60, 60, 75, 90, 120, 120]
-  max_acceleration_deg_s2: [240, 240, 240, 300, 360, 480, 480]
+  max_velocity_deg_s: [100, 100, 100, 120, 150, 180, 180]
+  max_acceleration_deg_s2: [500, 500, 500, 600, 750, 900, 900]
   max_reference_delta_deg: 45.0
   stream_frequency_hz: 50.0
   # Keep command saturation inside, rather than beyond, vendor hard limits.
@@ -54,17 +54,40 @@ robot:
     # 超过该深度的后摆仍会在发送前被拒绝。
     min_flange_x_m: -0.345
     flange_tool_index: 0
+    # Measured 2026-12-07.  Official base mesh front is X=+0.09578 m and its
+    # top is Z=+0.29060 m in the D3 shoulder frame.  The table near edge is
+    # 20 cm in front of that column face and its top is 73 cm below the robot
+    # top, hence X=+0.29578 m and Z=-0.43940 m.  Treat the table as an
+    # effectively infinite solid for X>=near_x and Z<=top_z.  The MuJoCo
+    # checker expands both faces by another 2 cm and checks the full right-arm
+    # mesh along at least five samples from the last safe command to each target.
+    table_block:
+      enabled: true
+      near_x_m: 0.29578
+      # Recalibrated from the manually verified near-table pose on 2026-12-08:
+      # q=[-0.115547, 0.051128, 0.011566, -0.933228, -0.057463,
+      #    0.023401, 0.055085].  The original -0.43940 conversion placed the
+      # virtual tabletop about 18 cm too high.  With this value and the 2 cm
+      # inflation, the verified pose/path is clear and another ~4 deg of J4
+      # lowering reaches the gripper collision boundary.
+      top_z_m: -0.62000
+      safety_margin_m: 0.020
+      path_samples: 5
+      # Large point-to-point requests get extra samples automatically so no
+      # adjacent collision-check state differs by more than two joint degrees.
+      max_path_joint_step_deg: 2.0
 
   # 由上位机以单关节、低速方式人工验证的初始化路径。程序仅在当前
   # 姿态已接近 P0 时才允许回放，避免从未知姿态直接穿越工作空间。
   startup_trajectory:
     enabled: true
     start_tolerance_deg: 3.0
-    # 中断恢复走廊：按上位机滑条位置计算。J1 在 40%--60% 且 J4<20%
+    # 中断恢复走廊：按上位机滑条位置计算。J1 在 40%--60% 且 J4<35%
     # 时，说明已经过 P1 后摆段，以小步连续跟随到 P3，不再后摆。
+    # 35% 覆盖 2026-12-08 重新示教的穿戴友好预备位（J4≈27.9%）。
     # 恢复判定只使用这两个条件；其他关节不参与判定。
     resume_j1_percent_range: [40.0, 60.0]
-    resume_j4_max_percent: 20.0
+    resume_j4_max_percent: 35.0
     waypoint_tolerance_deg: 3.0
     frequency_hz: 30
     max_command_step_deg: 1.0
@@ -78,8 +101,27 @@ robot:
         joint_rad: [0.536188, 0.000729, -0.000422, -0.000207, -0.000023, -0.000031, -0.000023]
       - name: P2_raise_forward
         joint_rad: [0.537423, 0.000721, -0.000422, -1.540071, -0.000031, 0.000031, -0.000023]
+      # P2 cannot be connected directly to P3: that joint interpolation sends
+      # both gripper fingers through the measured table.  These conservative
+      # J1/J4-only detour points were checked at 101 samples per segment in the
+      # official D3 MuJoCo mesh.  Keep the first live run at pendant speed 10
+      # with an operator on the physical emergency stop.
+      - name: P2a_lower_clearance
+        joint_rad: [0.537423, 0.000721, -0.000422, -1.610000, -0.000031, 0.000031, -0.000023]
+      - name: P2b_rear_clearance
+        joint_rad: [0.610000, 0.000721, -0.000422, -1.610000, -0.000031, 0.000031, -0.000023]
+      - name: P2c_lower_clearance
+        joint_rad: [0.610000, 0.000721, -0.000422, -1.760000, -0.000031, 0.000031, -0.000023]
+      - name: P2d_rear_clearance
+        joint_rad: [0.680000, 0.000721, -0.000422, -1.760000, -0.000031, 0.000031, -0.000023]
+      - name: P2e_raise_over_edge
+        joint_rad: [0.680000, 0.000721, -0.000422, -1.970000, -0.000031, 0.000031, -0.000023]
+      - name: P2f_move_forward_above_table
+        joint_rad: [0.010132, 0.000721, -0.000422, -1.970000, -0.000031, 0.000031, -0.000023]
       - name: P3_ready
-        joint_rad: [0.010132, 0.000690, -0.000407, -1.539902, -0.000038, 0.000038, -0.000023]
+        # 2026-12-08 在真机上人工定格的穿戴友好预备位。该姿态以及
+        # P2f -> P3 的关节插值已用膨胀桌面模型进行 501 点离线审计。
+        joint_rad: [-0.436349, -0.284116, 0.378050, -0.926977, -0.453867, -0.107440, 0.285098]
 
   # Right-hand CAN gripper. Trigger 512 (released) maps to fully open and
   # 3584 (fully pressed) maps to closed; teleoperation entry itself does not
@@ -120,17 +162,40 @@ robot:
 
   # Offline-tested Cartesian candidate. It is intentionally disconnected
   # from set_joint_target(): enabling it here does not authorize live motion.
-  # Five interpolation steps emulate the 50 Hz control stream from the ~9 Hz
+  # Six interpolation steps emulate the 50 Hz control stream from the ~9 Hz
   # read-only calibration logs and prevent IK branch jumps.
   cartesian_mapping_candidate:
-    control_enabled: false
+    # First real-robot validation mode. Live startup additionally requires
+    # D3_CARTESIAN_TEST_EXECUTE=I_CONFIRM_D3_CARTESIAN_SIM_VALIDATED.
+    control_enabled: true
     translation_gain: 0.7
-    orientation_gain: 0.5
+    orientation_gain: 0.45
+    # Pure-offline Kabsch fit from the existing x/y/z/rx/ry/rz probe logs
+    # after replacing the approximate arm model with the official Exo Std
+    # chain. Re-run d3_exo_frame_alignment.py after a cleaner rx trial.
     shoulder_to_robot_rotation:
-      - [1, 0, 0]
-      - [0, 1, 0]
-      - [0, 0, 1]
-    replay_interpolation_steps: 5
+      - [0.8736869090, -0.2301820097, -0.4285877126]
+      - [0.1404440027,  0.9628120158, -0.2307997062]
+      - [0.4657753398,  0.1414541081,  0.8735239368]
+    runtime:
+      # Bound the Cartesian target itself before IK. At 50 Hz these values
+      # allow up to 16 mm and 3 degrees per cycle, fast enough for the current
+      # wearable while preventing a stale safe-hold target from being chased
+      # in one discontinuous jump.
+      maximum_translation_speed_m_s: 0.45
+      maximum_orientation_speed_deg_s: 100.0
+      # The first 8 cm / 20 degree hardware trial passed on 2026-12-08.
+      # Disable only that temporary local envelope for the extended trial;
+      # table/rear-workspace guards, joint soft limits and IK continuity stay active.
+      maximum_reference_translation_m: null
+      maximum_reference_orientation_deg: null
+      # If a full bounded step crosses an IK branch/workspace boundary, retry
+      # progressively shorter steps and accept the longest safe one.
+      line_search_fractions: [1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125]
+    replay_interpolation_steps: 6
+    # These limits are also enforced by the MuJoCo visualizer at runtime.
+    # A vendor IK "success" is held rather than followed when it jumps to a
+    # distant joint branch or its forward-kinematics residual exceeds them.
     acceptance:
       minimum_ik_success_rate: 1.0
       maximum_joint_step_deg: 6.0
@@ -147,15 +212,14 @@ exo:
   baudrate: 2000000
   red_button_mask: 0x0002
   clip_actions: false
-  # 2026-12-01 operator measurements, joint-center to joint-center. This
-  # geometry is available to the offline Cartesian analyzer only. The
-  # encoder zero/sign/axis frame is not yet validated, so live Cartesian
-  # control remains disabled even though the three lengths are known.
+  # Qnbot Exo Std (device_type 0x0101) official Xacro geometry. Both
+  # telescopic sections were measured 12 mm beyond their minimum setting on
+  # 2026-12-07. Axis vectors, structural offsets, and the right-arm mount
+  # transform come from the vendor model in qnbot-exo-std-demo.
   kinematics:
-    upper_arm_m: 0.315
-    forearm_m: 0.230
-    handle_offset_m: 0.065
-    joint_axes: [y, x, z, y, z, y, x]
+    model: qnbot_exo_std_official
+    upper_arm_extension_m: 0.012
+    forearm_extension_m: 0.012
     encoder_zero_rad: [0, 0, 0, 0, 0, 0, 0]
     joint_sign: [1, 1, 1, 1, 1, 1, 1]
     encoder_frame_verified: false
@@ -195,7 +259,9 @@ STREAM_FREQ: 50
 dashboard:
   enabled: true
   telemetry_endpoint: tcp://127.0.0.1:8766
-  status_hz: 10
+  # Full controller telemetry uses several SDK round trips. Five hertz keeps
+  # the UI responsive without injecting a 10 Hz latency spike into tracking.
+  status_hz: 5
   preview_fps: 15
 
 # The two collection cameras use stable /dev/v4l/by-id paths rather than a

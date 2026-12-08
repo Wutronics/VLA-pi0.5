@@ -18,46 +18,48 @@ from teleoperator.kinematics import (
 class QnbotRightArmKinematicsTest(unittest.TestCase):
     def setUp(self) -> None:
         self.geometry = RightArmGeometry(
-            upper_arm_m=0.315,
-            forearm_m=0.230,
-            handle_offset_m=0.065,
+            upper_arm_extension_m=0.012,
+            forearm_extension_m=0.012,
         )
         self.model = QnbotRightArmKinematics(self.geometry)
 
-    def test_measured_neutral_reach_is_610_mm(self) -> None:
+    def test_official_zero_pose_includes_mount_and_structural_offsets(self) -> None:
         pose = self.model.forward_pose([0.0] * 7)
-        np.testing.assert_allclose(pose[:3], [0.0, 0.0, -0.610], atol=1e-12)
-        np.testing.assert_allclose(pose[3:], [0.0, 0.0, 0.0, 1.0], atol=1e-12)
+        np.testing.assert_allclose(
+            pose[:3], [0.000072, -0.652100, 0.343249], atol=1e-12
+        )
+        np.testing.assert_allclose(
+            pose[3:], [math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)], atol=1e-12
+        )
 
-    def test_shoulder_pitch_rotates_full_chain(self) -> None:
+    def test_j1_uses_official_positive_z_axis_before_mount_rotation(self) -> None:
         pose = self.model.forward_pose([math.pi / 2.0] + [0.0] * 6)
-        np.testing.assert_allclose(pose[:3], [-0.610, 0.0, 0.0], atol=1e-12)
+        np.testing.assert_allclose(
+            pose[:3], [-0.343228, -0.652100, -0.000051], atol=1e-12
+        )
 
-    def test_elbow_flexes_only_distal_links(self) -> None:
+    def test_j4_follows_vendor_negative_x_axis(self) -> None:
         joint = [0.0, 0.0, 0.0, math.pi / 2.0, 0.0, 0.0, 0.0]
         pose = self.model.forward_pose(joint)
-        np.testing.assert_allclose(pose[:3], [-0.295, 0.0, -0.315], atol=1e-12)
+        np.testing.assert_allclose(
+            pose[:3], [0.000072, -0.273800, 0.034949], atol=1e-12
+        )
 
-    def test_forearm_roll_changes_orientation_not_straight_arm_position(self) -> None:
-        reference = self.model.forward_pose([0.0] * 7)
-        rolled = self.model.forward_pose([0.0] * 4 + [math.pi / 3.0, 0.0, 0.0])
-        np.testing.assert_allclose(rolled[:3], reference[:3], atol=1e-12)
-        self.assertFalse(np.allclose(rolled[3:], reference[3:]))
-
-    def test_wrist_flex_moves_only_handle_offset(self) -> None:
-        joint = [0.0] * 5 + [math.pi / 2.0, 0.0]
-        pose = self.model.forward_pose(joint)
-        np.testing.assert_allclose(pose[:3], [-0.065, 0.0, -0.545], atol=1e-12)
+    def test_extensions_modify_only_the_two_vendor_telescopic_segments(self) -> None:
+        origins = self.geometry.joint_origins_m
+        self.assertAlmostEqual(origins[3, 2], 0.294)
+        self.assertAlmostEqual(origins[5, 1], 0.2064)
+        self.assertAlmostEqual(self.geometry.nominal_upper_arm_m, 0.294)
+        self.assertAlmostEqual(self.geometry.nominal_forearm_m, 0.2064)
 
     def test_config_rejects_unphysical_geometry(self) -> None:
-        with self.assertRaisesRegex(ValueError, "upper_arm_m"):
-            RightArmGeometry(0.0, 0.230, 0.065)
+        with self.assertRaisesRegex(ValueError, "upper_arm_extension_m"):
+            RightArmGeometry(-0.001, 0.012)
 
     def test_encoder_zero_and_sign_are_explicit(self) -> None:
         geometry = RightArmGeometry(
-            0.315,
-            0.230,
-            0.065,
+            0.012,
+            0.012,
             encoder_zero_rad=(0.1,) * 7,
             joint_sign=(-1.0,) * 7,
         )
@@ -70,10 +72,12 @@ class QnbotRightArmKinematicsTest(unittest.TestCase):
         np.testing.assert_allclose(quaternion_xyzw_to_matrix(quaternion), rotation, atol=1e-12)
 
     def test_rotation_power_scales_angle(self) -> None:
-        _, rotation = self.model.forward_matrix([math.pi / 2.0] + [0.0] * 6)
+        rotation = quaternion_xyzw_to_matrix(
+            [0.0, 0.0, math.sin(math.pi / 4.0), math.cos(math.pi / 4.0)]
+        )
         half = rotation_matrix_power(rotation, 0.5)
         expected = quaternion_xyzw_to_matrix(
-            self.model.forward_pose([math.pi / 4.0] + [0.0] * 6)[3:]
+            [0.0, 0.0, math.sin(math.pi / 8.0), math.cos(math.pi / 8.0)]
         )
         np.testing.assert_allclose(half, expected, atol=1e-12)
 
@@ -83,9 +87,11 @@ class QnbotRightArmKinematicsTest(unittest.TestCase):
         )
         retargeter.capture([0.0] * 7, [0.4, -0.2, 0.1, 0.0, 0.0, 0.0, 1.0])
         target = retargeter.map([0.0, 0.0, 0.0, math.pi / 2.0, 0.0, 0.0, 0.0])
-        # Elbow flexion moves the distal 295 mm from -Z to -X. At 0.5 gain,
-        # the target shifts -147.5 mm in X and +147.5 mm in Z.
-        np.testing.assert_allclose(target[:3], [0.2525, -0.2, 0.2475], atol=1e-12)
+        # The full vendor chain includes the elbow and wrist structural
+        # offsets. At 0.5 gain the measured delta is applied in torso frame.
+        np.testing.assert_allclose(
+            target[:3], [0.4, -0.01085, -0.05415], atol=1e-12
+        )
         np.testing.assert_allclose(target[3:], [0.0, 0.0, 0.0, 1.0], atol=1e-12)
 
     def test_cartesian_retargeter_requires_reference_capture(self) -> None:

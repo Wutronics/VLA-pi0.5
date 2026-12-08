@@ -46,11 +46,29 @@ def _principal_motion(points: np.ndarray) -> dict[str, Any]:
     }
 
 
-def analyze_file(path: Path, model: QnbotRightArmKinematics) -> dict[str, Any]:
+def _raw_exo_joint(row: dict[str, Any], exo_config: dict[str, Any]) -> np.ndarray:
+    if row.get("exo_joint_space") == "qnbot_raw_encoder":
+        return np.asarray(row["exo_right_joint_rad"], dtype=np.float64)
+    action = np.asarray(
+        row.get("exo_right_action_rad", row["exo_right_joint_rad"]),
+        dtype=np.float64,
+    )
+    sign = np.asarray(exo_config["sign_flip_right"], dtype=np.float64)
+    offset = np.asarray(exo_config["zero_offsets_right"], dtype=np.float64)
+    return action / sign + offset
+
+
+def analyze_file(
+    path: Path,
+    model: QnbotRightArmKinematics,
+    exo_config: dict[str, Any],
+) -> dict[str, Any]:
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
     if not rows:
         raise ValueError(f"{path} contains no samples")
-    exo_joint = np.asarray([row["exo_right_joint_rad"] for row in rows], dtype=np.float64)
+    exo_joint = np.asarray(
+        [_raw_exo_joint(row, exo_config) for row in rows], dtype=np.float64
+    )
     if exo_joint.ndim != 2 or exo_joint.shape[1] != 7 or not np.isfinite(exo_joint).all():
         raise ValueError(f"{path} contains invalid exoskeleton joints")
     exo_pose = np.asarray([model.forward_pose(joint) for joint in exo_joint])
@@ -93,25 +111,32 @@ def main() -> int:
     config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
     geometry = RightArmGeometry.from_config(config["exo"]["kinematics"])
     model = QnbotRightArmKinematics(geometry)
-    paths = [Path(path) for path in sorted(glob.glob(args.input_glob))]
+    candidates = [
+        Path(path)
+        for path in sorted(glob.glob(args.input_glob))
+        if "-sim-" not in Path(path).name
+    ]
+    paths = [path for path in candidates if path.stat().st_size > 0]
+    ignored_empty = [str(path) for path in candidates if path.stat().st_size == 0]
     if not paths:
         raise SystemExit(f"no calibration logs matched {args.input_glob!r}")
     result = {
         "geometry": {
-            "upper_arm_m": geometry.upper_arm_m,
-            "forearm_m": geometry.forearm_m,
-            "handle_offset_m": geometry.handle_offset_m,
-            "total_reach_m": (
-                geometry.upper_arm_m + geometry.forearm_m + geometry.handle_offset_m
-            ),
-            "joint_axes": list(geometry.joint_axes),
+            "model": "qnbot_exo_std_official",
+            "upper_arm_extension_m": geometry.upper_arm_extension_m,
+            "forearm_extension_m": geometry.forearm_extension_m,
+            "nominal_upper_arm_m": geometry.nominal_upper_arm_m,
+            "nominal_forearm_m": geometry.nominal_forearm_m,
+            "joint_origins_m": geometry.joint_origins_m.tolist(),
             "encoder_frame_verified": geometry.encoder_frame_verified,
         },
         "control_authorized": False,
         "warning": (
-            "Candidate FK only: encoder zero/sign/axes require validation before live control."
+            "Candidate FK only: vendor axes are loaded, but encoder zero/sign and the "
+            "fitted base-frame alignment require validation before live control."
         ),
-        "trials": [analyze_file(path, model) for path in paths],
+        "ignored_empty_files": ignored_empty,
+        "trials": [analyze_file(path, model, config["exo"]) for path in paths],
     }
     encoded = json.dumps(result, ensure_ascii=False, indent=2)
     if args.output is not None:

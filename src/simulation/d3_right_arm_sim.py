@@ -103,12 +103,22 @@ class D3RightArmSim:
         """Read-only diagnostic used to verify that the left arm stays frozen."""
         return tuple(float(value) for value in self._robot.get_left_joint_pos())
 
-    def _freeze_left(self) -> None:
+    @property
+    def viewer_is_running(self) -> bool:
+        """Return whether the optional interactive viewer is still open."""
+        if self._robot.viewer is None:
+            return True
+        return bool(self._robot.viewer.is_running())
+
+    def _pin_left_state(self) -> None:
         left_slice = self._robot.LEFT_ARM_SLICE
         self._robot.data.qpos[left_slice] = self._left_initial
         self._robot.data.qvel[left_slice] = 0.0
         self._robot.data.qacc[left_slice] = 0.0
         self._robot.data.ctrl[left_slice] = 0.0
+
+    def _freeze_left(self) -> None:
+        self._pin_left_state()
         mujoco.mj_forward(self._robot.model, self._robot.data)
 
     def _validate_joint_target(self, values: Iterable[float]) -> np.ndarray:
@@ -131,14 +141,33 @@ class D3RightArmSim:
     def step(self, steps: int = 1) -> None:
         if steps < 1:
             raise ValueError("steps must be at least 1")
-        for _ in range(steps):
+        # The vendor wrapper synchronizes the GLFW viewer after every call.
+        # Calling it once per 1 ms physics step makes an interactive trajectory
+        # tens of times slower than real time.  Advance physics in 20 ms
+        # batches, suppress the wrapper's intermediate sync, then render once
+        # after restoring the frozen left arm.
+        render_batch_steps = max(1, round(0.020 / self.timestep_s))
+        remaining = steps
+        while remaining:
+            chunk = min(remaining, render_batch_steps)
+            chunk_started = time.monotonic()
             self._freeze_left()
-            self._robot.step(1)
+            viewer = self._robot.viewer
+            if viewer is None:
+                self._robot.step(chunk)
+            else:
+                self._robot.viewer = None
+                try:
+                    self._robot.step(chunk)
+                finally:
+                    self._robot.viewer = viewer
             self._freeze_left()
-            if self._robot.viewer is not None:
-                self._robot.viewer.sync()
+            if viewer is not None:
+                viewer.sync()
             if self._realtime:
-                time.sleep(self.timestep_s)
+                elapsed = time.monotonic() - chunk_started
+                time.sleep(max(0.0, chunk * self.timestep_s - elapsed))
+            remaining -= chunk
 
     def state(self) -> RightArmState:
         return RightArmState(
@@ -168,6 +197,40 @@ class D3RightArmSim:
         total_steps = int(np.ceil((duration_s + settle_s) / self.timestep_s))
         self.step(total_steps)
         return self.state()
+
+    def track_joint(self, target_rad: Iterable[float]) -> None:
+        """Set one validated streaming target for the simulated right arm.
+
+        The caller controls the update frequency and advances physics with
+        :meth:`step`. This mirrors the vendor streaming contract without
+        exposing its left-arm command.
+        """
+        target = self._validate_joint_target(target_rad)
+        result = self._robot.track_right_joint(target.tolist(), gripper_pos=-1.0)
+        if result != 1:
+            raise RuntimeError("The vendor simulator rejected the tracking target.")
+
+    def track_joint_steps(self, target_rad: Iterable[float], *, steps: int) -> None:
+        """Track a target for several physics steps and render only once.
+
+        The upstream streaming call computes a torque for the current physics
+        state. Recomputing it at each 1 ms step keeps the controller closed
+        loop, while syncing the viewer once per outer control cycle avoids the
+        severe GUI latency caused by rendering every physics step.
+        """
+        target = self._validate_joint_target(target_rad)
+        if steps < 1:
+            raise ValueError("steps must be at least 1")
+        for _ in range(steps):
+            self._pin_left_state()
+            result = self._robot.track_right_joint(target.tolist(), gripper_pos=-1.0)
+            if result != 1:
+                raise RuntimeError("The vendor simulator rejected the tracking target.")
+            mujoco.mj_step(self._robot.model, self._robot.data)
+        self._pin_left_state()
+        mujoco.mj_forward(self._robot.model, self._robot.data)
+        if self._robot.viewer is not None:
+            self._robot.viewer.sync()
 
     def move_pose(
         self,

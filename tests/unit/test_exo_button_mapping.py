@@ -1,8 +1,17 @@
 from __future__ import annotations
 
 import unittest
+from threading import Lock
 
-from teleoperator.read_exo import ButtonEdgeLatch, decode_buttons, red_button_pressed
+import numpy as np
+
+from teleoperator.read_exo import (
+    ButtonEdgeLatch,
+    ExoReader,
+    TelemetrySnapshot,
+    decode_buttons,
+    red_button_pressed,
+)
 
 
 class ExoButtonMappingTest(unittest.TestCase):
@@ -35,6 +44,36 @@ class ExoButtonMappingTest(unittest.TestCase):
 
         self.assertEqual(int(latch.consume()[1]), 1)
         self.assertEqual(int(latch.consume()[1]), 0)
+
+    def test_read_exposes_only_seven_fk_encoder_joints_per_arm(self) -> None:
+        reader = ExoReader.__new__(ExoReader)
+        reader.ZERO_OFFSETS_LEFT = np.zeros(7, dtype=np.float32)
+        reader.ZERO_OFFSETS_RIGHT = np.zeros(7, dtype=np.float32)
+        reader.SIGN_FLIP_LEFT = np.ones(7, dtype=np.float32)
+        reader.SIGN_FLIP_RIGHT = np.ones(7, dtype=np.float32)
+        reader.CLIP_ACTIONS = False
+        reader.JOINT_MIN = np.full(14, -np.inf, dtype=np.float32)
+        reader.JOINT_MAX = np.full(14, np.inf, dtype=np.float32)
+        reader.RED_BUTTON = 0x0002
+        reader._telemetry_lock = Lock()
+        reader._button_edges = ButtonEdgeLatch()
+        reader._latest = TelemetrySnapshot(
+            protocol="legacy",
+            timestamp=1.0,
+            joystick_left=[0, 0, 0b1111, 0],
+            joystick_right=[0, 0, 0b1111, 0],
+            arm_joint_left_rad=[float(index) for index in range(8)],
+            arm_joint_right_rad=[float(index + 10) for index in range(8)],
+        )
+
+        frame = reader.read()
+
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(frame["raw_left_joint_rad"].shape, (7,))
+        self.assertEqual(frame["raw_right_joint_rad"].shape, (7,))
+        self.assertEqual(frame["raw_right_joint_rad"].tolist(), list(range(10, 17)))
+        self.assertEqual(frame["action"].shape, (14,))
 
 
 if __name__ == "__main__":
