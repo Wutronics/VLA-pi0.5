@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
+from src.robots.d3 import SafetyViolation
 from teleoperator.main import ExoTeleopRecorder
 from teleoperator.robot_impl.d3_right_robot import D3RightArmController
 
@@ -51,10 +52,11 @@ class _Robot:
     alignment_moves_robot = False
     uses_raw_right_exoskeleton = True
 
-    def __init__(self, recorder: ExoTeleopRecorder, fail_return: bool = False):
+    def __init__(self, recorder: ExoTeleopRecorder, fail_return: bool = False, fail_gate_once: bool = False):
         self.recorder = recorder
         self.events: list[str] = []
         self.fail_return = fail_return
+        self.fail_gate_once = fail_gate_once
 
     def tick(self):
         pass
@@ -82,6 +84,12 @@ class _Robot:
     def stop_motion(self, reason):
         self.events.append("stop")
 
+    def assert_return_release_ready(self):
+        self.events.append("gripper_gate")
+        if self.fail_gate_once:
+            self.fail_gate_once = False
+            raise SafetyViolation("gripper is still closing")
+
     def return_to_collection_ready(self):
         self.events.append("return")
         if self.fail_return:
@@ -106,7 +114,7 @@ class _Dataset:
 
 
 class D3EpisodeCycleTest(unittest.TestCase):
-    def _run(self, frames: list[dict], *, fail_return: bool = False):
+    def _run(self, frames: list[dict], *, fail_return: bool = False, fail_gate_once: bool = False):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "config.yaml"
             config.write_text(
@@ -120,7 +128,7 @@ class D3EpisodeCycleTest(unittest.TestCase):
                 encoding="utf-8",
             )
             recorder = ExoTeleopRecorder(str(config))
-            robot = _Robot(recorder, fail_return=fail_return)
+            robot = _Robot(recorder, fail_return=fail_return, fail_gate_once=fail_gate_once)
             exo = _Exo(frames, recorder)
             dataset = _Dataset()
 
@@ -160,6 +168,16 @@ class D3EpisodeCycleTest(unittest.TestCase):
         self.assertEqual(events.count("return"), 1)
         self.assertEqual(state, ExoTeleopRecorder.State.IDLE)
 
+    def test_closed_gripper_defers_blue_key_end_without_stopping(self):
+        events, dataset, state = self._run([
+            _frame(True), _frame(), _frame(True), _frame(), _frame(True),
+        ], fail_gate_once=True)
+        self.assertEqual(dataset.num_episodes, 1)
+        self.assertEqual(events.count("gripper_gate"), 2)
+        self.assertEqual(events.count("stop"), 1)
+        self.assertEqual(events.count("return"), 1)
+        self.assertEqual(state, ExoTeleopRecorder.State.HOME)
+
     def test_return_preflights_full_path_before_streaming(self):
         controller = D3RightArmController.__new__(D3RightArmController)
         controller._startup_trajectory = [("P3_ready", np.ones(7))]
@@ -184,6 +202,48 @@ class D3EpisodeCycleTest(unittest.TestCase):
         controller._adapter.validate_workspace_target.assert_called_once()
         controller._stream_to_startup_target.assert_not_called()
         controller._adapter.stop_motion.assert_called_once_with("episode_return_failed")
+
+    def test_synchronized_return_stays_on_preflighted_line(self):
+        # The 14:09 return previously bent into the table when the seven
+        # joints were independently limited. A shared progress scalar cannot.
+        current = np.array([
+            -1.3887665, 0.0658154, 0.3093656, 1.3287955,
+            -1.1678119, -1.1518048, 1.4862050,
+        ])
+        target = np.array([
+            -0.436349, -0.284116, 0.378050, -0.926977,
+            -0.453867, -0.107440, 0.285098,
+        ])
+        waypoints = D3RightArmController._synchronized_return_waypoints(
+            current, target,
+            frequency_hz=30.0,
+            max_step_rad=np.deg2rad(1.0),
+            max_velocity_rad_s=np.full(7, np.deg2rad(10.0)),
+            max_acceleration_rad_s2=np.full(7, np.deg2rad(30.0)),
+        )
+        self.assertLess(len(waypoints) / 30.0, 45.0)
+        previous = current
+        delta = target - current
+        for waypoint in waypoints:
+            self.assertLessEqual(np.max(np.abs(waypoint - previous)), np.deg2rad(1.0) + 1e-12)
+            ratios = (waypoint - current)[np.abs(delta) > 1e-9] / delta[np.abs(delta) > 1e-9]
+            self.assertLess(np.ptp(ratios), 1e-9)
+            previous = waypoint
+        np.testing.assert_allclose(waypoints[-1], target)
+
+    def test_episode_end_requires_gripper_command_and_feedback_open(self):
+        controller = D3RightArmController.__new__(D3RightArmController)
+        controller._gripper_enabled = True
+        controller._gripper_max_m = 0.077
+        controller._latest_gripper_command_m = 0.06938
+        controller._adapter = Mock()
+        controller._adapter.read_right_gripper.return_value = 0.07066
+        controller.cfg = {"episode_return_min_gripper_opening_m": 0.070}
+        with self.assertRaisesRegex(SafetyViolation, "release the object"):
+            controller.assert_return_release_ready()
+        controller._latest_gripper_command_m = 0.077
+        controller._adapter.read_right_gripper.return_value = 0.075
+        controller.assert_return_release_ready()
 
     def test_lost_exoskeleton_stream_stops_and_locks_recording(self):
         recorder = ExoTeleopRecorder.__new__(ExoTeleopRecorder)

@@ -29,6 +29,7 @@ if str(REPO_ROOT) not in sys.path:
 from src.robots.d3 import (
     D3TableCollisionGuard,
     D3RightArmSafetyAdapter,
+    LatchedTableHazard,
     RecoverableTargetViolation,
     RightArmSafetyConfig,
     SafetyViolation,
@@ -525,6 +526,16 @@ class D3RightArmController(BaseRobotController):
             if self._table_collision_config is not None
             else None
         )
+        latch_path = Path(
+            self.cfg.get("table_hazard_latch_path", "artifacts/safety/d3_right_table_lockout.json")
+        )
+        if not latch_path.is_absolute():
+            latch_path = REPO_ROOT / latch_path
+        if table_collision_guard is not None and latch_path.exists():
+            raise LatchedTableHazard(
+                f"D3 table hazard lockout is active at {latch_path}; "
+                "this collector will not connect or move until supervised recovery is complete"
+            )
         safety = RightArmSafetyConfig(
             max_joint_step_rad=tuple(self._max_feedback_error_rad.tolist()),
             soft_joint_step_rad=tuple(self._feedback_lead_soft_rad.tolist()),
@@ -539,6 +550,7 @@ class D3RightArmController(BaseRobotController):
             min_flange_x_m=self._min_flange_x_m,
             flange_tool_index=self._flange_tool_index,
             table_collision_guard=table_collision_guard,
+            table_hazard_latch_path=latch_path if table_collision_guard is not None else None,
             log_path=Path(self.cfg.get("command_log_path", "artifacts/evaluation/d3-teleop.jsonl")),
         )
         self._adapter = D3RightArmSafetyAdapter.from_carm(
@@ -1080,8 +1092,55 @@ class D3RightArmController(BaseRobotController):
         target = self._startup_trajectory[-1][1]
         return bool(np.max(np.abs(current - target)) <= self._startup_trajectory_tolerance_rad)
 
+    def assert_return_release_ready(self) -> None:
+        """Reject the blue-key end edge until the gripper is stably open."""
+        if not self._gripper_enabled or self._adapter is None:
+            return
+        minimum = float(self.cfg.get("episode_return_min_gripper_opening_m", 0.070))
+        margin = float(self.cfg.get("episode_return_gripper_opening_margin_m", 0.002))
+        if (
+            not math.isfinite(minimum) or not math.isfinite(margin)
+            or minimum < 0 or margin < 0 or minimum + margin > self._gripper_max_m
+        ):
+            raise SafetyViolation("episode return gripper opening gate is invalid")
+        feedback = self._adapter.read_right_gripper()
+        required = minimum + margin
+        if self._latest_gripper_command_m < required or feedback < required:
+            raise SafetyViolation(
+                "release the object and wait for the gripper to open before ending the episode: "
+                f"command={self._latest_gripper_command_m:.4f} m, "
+                f"feedback={feedback:.4f} m, required={required:.4f} m"
+            )
+
+    @staticmethod
+    def _synchronized_return_waypoints(
+        current: np.ndarray,
+        target: np.ndarray,
+        *,
+        frequency_hz: float,
+        max_step_rad: float,
+        max_velocity_rad_s: np.ndarray,
+        max_acceleration_rad_s2: np.ndarray,
+    ) -> list[np.ndarray]:
+        """Keep every return joint on one preflighted straight-line path."""
+        delta = target - current
+        distance = np.abs(delta)
+        period = 1.0 / frequency_hz
+        # Smoothstep has max first derivative 1.5 and max second
+        # derivative 6.  The sample count bounds speed, acceleration and
+        # individual command step even if the loop runs slower than nominal.
+        count = max(1, math.ceil(max(
+            float(np.max(1.5 * distance / (max_velocity_rad_s * period))),
+            float(np.max(np.sqrt(6.0 * distance / max_acceleration_rad_s2) / period)),
+            float(np.max(1.5 * distance / max_step_rad)),
+        )))
+        return [
+            current + delta * (3.0 * (index / count) ** 2 - 2.0 * (index / count) ** 3)
+            for index in range(1, count + 1)
+        ]
+
     def return_to_collection_ready(self) -> None:
-        """Return to P3 only if the entire direct joint path is collision-free."""
+        """Return to P3 along the same synchronized path preflighted above."""
         if not self._startup_trajectory:
             raise SafetyViolation("collection cycle requires a configured startup trajectory")
         target = self._startup_trajectory[-1][1]
@@ -1117,20 +1176,58 @@ class D3RightArmController(BaseRobotController):
                     waypoint.tolist(), reference_rad=previous.tolist()
                 )
                 previous = waypoint
-            # The tracking adapter also validates every actual command.
+            # A per-axis limiter bends a straight joint path and can bring
+            # the gripper into the table despite a clear straight preflight.
+            # Stream one common progress scalar for all seven joints instead.
             if np.max(np.abs(current - target)) > self._startup_trajectory_tolerance_rad:
-                self._stream_to_startup_target(
-                    target,
-                    label="episode_return_P3_ready",
+                waypoints = self._synchronized_return_waypoints(
+                    current, target,
                     frequency_hz=self._startup_trajectory_frequency_hz,
-                    timeout_s=float(self.cfg.get("episode_return_timeout_s", 45.0)),
-                    tolerance_rad=self._startup_trajectory_tolerance_rad,
                     max_step_rad=self._startup_trajectory_max_step_rad,
                     max_velocity_rad_s=self._startup_trajectory_max_velocity_rad_s,
                     max_acceleration_rad_s2=self._startup_trajectory_max_acceleration_rad_s2,
                 )
-        except Exception:
-            self._adapter.stop_motion("episode_return_failed")
+                timeout_s = float(self.cfg.get("episode_return_timeout_s", 45.0))
+                period_s = 1.0 / self._startup_trajectory_frequency_hz
+                if len(waypoints) * period_s >= timeout_s:
+                    raise SafetyViolation("episode return cannot finish within its configured timeout")
+                print("[D3] 正在沿已预检的同步关节路径低速回到 P3_ready")
+                started = time.monotonic()
+                for waypoint in waypoints:
+                    if time.monotonic() - started > timeout_s:
+                        raise SafetyViolation("episode return timed out")
+                    sent = self._adapter.track_joint(
+                        waypoint.tolist(), synchronized_path=True
+                    )
+                    self._latest_command = np.asarray(sent, dtype=np.float64)
+                    time.sleep(period_s)
+                while True:
+                    if time.monotonic() - started > timeout_s:
+                        raise SafetyViolation("episode return timed out waiting for feedback")
+                    feedback = np.asarray(
+                        self._adapter.read_snapshot().right_joint_position_rad,
+                        dtype=np.float64,
+                    )
+                    if np.max(np.abs(feedback - target)) <= self._startup_trajectory_tolerance_rad:
+                        break
+                    sent = self._adapter.track_joint(
+                        target.tolist(), synchronized_path=True
+                    )
+                    self._latest_command = np.asarray(sent, dtype=np.float64)
+                    time.sleep(period_s)
+                self._latest_command = target.copy()
+                self._latest_velocity.fill(0.0)
+                self._last_command_time = None
+        except Exception as exc:
+            try:
+                if not isinstance(exc, LatchedTableHazard):
+                    self._adapter.stop_motion("episode_return_failed")
+            finally:
+                # Disk/log failure must never prevent task_stop.
+                try:
+                    self._adapter.record_event("episode_return_failed", error=str(exc))
+                except Exception:
+                    pass
             raise
         self._adapter.disarm_motion("episode_return_completed")
 

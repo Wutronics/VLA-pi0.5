@@ -2,6 +2,7 @@
 
 from .right_arm_safety import (
     D3RightArmSafetyAdapter,
+    LatchedTableHazard,
     RecoverableTargetViolation,
     RightArmSafetyConfig,
     SafetyViolation,
@@ -14,6 +15,7 @@ from .table_collision import (
 
 __all__ = [
     "D3RightArmSafetyAdapter",
+    "LatchedTableHazard",
     "RecoverableTargetViolation",
     "RightArmSafetyConfig",
     "SafetyViolation",

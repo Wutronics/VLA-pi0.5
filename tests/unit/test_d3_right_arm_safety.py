@@ -7,6 +7,7 @@ from pathlib import Path
 from src.robots.d3 import (
     D3TableCollisionGuard,
     D3RightArmSafetyAdapter,
+    LatchedTableHazard,
     RightArmSafetyConfig,
     SafetyViolation,
     TableCollisionConfig,
@@ -272,6 +273,24 @@ class D3RightArmSafetyAdapterTest(unittest.TestCase):
         self.assertAlmostEqual(third[0], 0.192)
         self.assertLess(third[0], 0.20)
 
+    def test_synchronized_return_governs_all_joints_by_one_scale(self) -> None:
+        adapter = D3RightArmSafetyAdapter(
+            self.client,
+            RightArmSafetyConfig(
+                tracking_enabled=True,
+                global_task_stop_verified=True,
+                max_joint_step_rad=0.05,
+                soft_joint_step_rad=0.02,
+            ),
+        )
+        adapter.arm_motion()
+        first = adapter.track_joint([0.03, 0.01] + [0.0] * 5, synchronized_path=True)
+        second = adapter.track_joint([0.04, 0.04] + [0.0] * 5, synchronized_path=True)
+        ratio_j0 = (second[0] - first[0]) / (0.04 - first[0])
+        ratio_j1 = (second[1] - first[1]) / (0.04 - first[1])
+        self.assertAlmostEqual(ratio_j0, ratio_j1)
+        self.assertLess(ratio_j0, 1.0)
+
     def test_soft_feedback_window_must_be_inside_hard_window(self) -> None:
         with self.assertRaisesRegex(ValueError, "soft_joint_step_rad"):
             D3RightArmSafetyAdapter(
@@ -335,6 +354,37 @@ class D3RightArmSafetyAdapterTest(unittest.TestCase):
         with self.assertRaisesRegex(SafetyViolation, "inflated table block"):
             adapter.track_joint([-0.8] + [0.0] * 6)
         self.assertFalse(any(name == "track_right_joint" for name, _ in self.client.calls))
+        self.assertTrue(any(name == "task_stop" for name, _ in self.client.calls))
+        with self.assertRaises(LatchedTableHazard):
+            adapter.arm_motion()
+        with self.assertRaises(LatchedTableHazard):
+            adapter.track_joint([0.0] * 7)
+        with self.assertRaises(LatchedTableHazard):
+            adapter.set_right_gripper(0.04, force_n=3.0)
+        self.assertFalse(any(name == "set_right_gripper" for name, _ in self.client.calls))
+
+    def test_table_hazard_persists_across_adapter_restart(self) -> None:
+        guard = D3TableCollisionGuard(TableCollisionConfig(0.29578, -0.43940))
+        with tempfile.TemporaryDirectory() as directory:
+            latch_path = Path(directory) / "table_lockout.json"
+            config = RightArmSafetyConfig(
+                tracking_enabled=True,
+                global_task_stop_verified=True,
+                max_joint_step_rad=1.0,
+                table_collision_guard=guard,
+                table_hazard_latch_path=latch_path,
+            )
+            adapter = D3RightArmSafetyAdapter(self.client, config)
+            adapter.arm_motion()
+            with self.assertRaises(LatchedTableHazard):
+                adapter.track_joint([-0.8] + [0.0] * 6)
+            self.assertTrue(latch_path.exists())
+            assert "predicted_table_collision" in latch_path.read_text()
+            restarted = D3RightArmSafetyAdapter(self.client, config)
+            self.client.calls.clear()
+            with self.assertRaises(LatchedTableHazard):
+                restarted.arm_motion()
+            self.assertEqual(self.client.calls, [])
 
     def test_gripper_requires_arm_preflight_then_uses_right_endpoint_only(self) -> None:
         with self.assertRaisesRegex(SafetyViolation, "motion is not armed"):

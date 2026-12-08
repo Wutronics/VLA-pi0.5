@@ -51,6 +51,7 @@ artifacts/logs/**
 artifacts/evaluation/**
 !artifacts/evaluation/README.md
 artifacts/calibration/**
+artifacts/safety/**
 
 # Common large robot-learning outputs
 *.parquet

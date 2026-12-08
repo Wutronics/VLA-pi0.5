@@ -32,6 +32,9 @@ robot:
   stale_command_timeout_ms: 250
   tracking_status_interval_ms: 200
   command_log_path: artifacts/evaluation/d3-right-live-test.jsonl
+  # Persistent software lockout after a predicted table collision. Never
+  # remove this file merely to restart a script; follow the recovery SOP.
+  table_hazard_latch_path: artifacts/safety/d3_right_table_lockout.json
 
   # 程序启动时的右臂预备姿态：关节 J1（代码 joint0）-90°、其余为 0，
   # 在官方 D3 模型中对应手臂向本体前方伸出约 0.61 m。当前先由人工
@@ -128,6 +131,9 @@ robot:
   episode_return_timeout_s: 45.0
   # Do not carry a grasped object through the automatic return path.
   episode_return_min_gripper_opening_m: 0.070
+  # Require command and measured opening above the threshold before accepting
+  # the blue-key end edge, so a closing gripper cannot pass the return gate.
+  episode_return_gripper_opening_margin_m: 0.002
 
   # Right-hand CAN gripper. Trigger 512 (released) maps to fully open and
   # 3584 (fully pressed) maps to closed; teleoperation entry itself does not

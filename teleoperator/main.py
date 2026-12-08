@@ -11,6 +11,7 @@ from collections import deque
 from datetime import datetime
 import shutil
 import signal
+import sys
 import time
 import threading
 from pathlib import Path
@@ -23,6 +24,10 @@ except ImportError:  # direct execution through teleoperator/main.py
     from read_exo import ExoReader
     from robot_base import BaseRobotController
 import numpy as np
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from src.robots.d3 import SafetyViolation
 
 try:  # Supports both `python teleoperator/main.py` and `python -m teleoperator.main`.
     from dashboard.camera_broker import CameraBroker, CameraSpec
@@ -814,6 +819,14 @@ class ExoTeleopRecorder:
 
                     elif self.state == self.State.RECORDING:
                         if self.episode_cycle_enabled:
+                            try:
+                                self.robot_ctrl.assert_return_release_ready()
+                            except SafetyViolation as exc:
+                                print(f"[🔵] 结束录制前请松开夹爪并等待张开：{exc}")
+                                self._event(f"暂缓结束录制：{exc}")
+                                self.prev_record_btn = record_btn if button_events is None else False
+                                self._publish_dashboard(exo_data, now, force=True)
+                                continue
                             self.robot_ctrl.stop_motion("blue_button_episode_end")
                         self._save_current_episode(now)
                         if self.episode_cycle_enabled:

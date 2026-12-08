@@ -1,10 +1,10 @@
 """Right-arm-only safety boundary for the CVTE D3 Python SDK.
 
 The vendor ``CArmDualBot`` exposes both arms and global controller methods.
-This adapter deliberately exposes only right-arm motion.  It never calls
-``set_ready``, ``set_servo_enable``, ``set_control_mode``, reset, gripper, or
-any left-arm command.  A caller must establish controller state on the teach
-pendant before explicitly arming motion here.
+This adapter deliberately exposes only right-arm motion and bounded right
+gripper commands. It never calls ``set_ready``, ``set_servo_enable``,
+``set_control_mode``, reset, or any left-arm command. A caller must establish
+controller state on the teach pendant before explicitly arming motion here.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import math
+import os
 from pathlib import Path
 import threading
 import time
@@ -65,6 +66,10 @@ class RecoverableTargetViolation(SafetyViolation):
     """
 
 
+class LatchedTableHazard(SafetyViolation):
+    """Table risk stopped the task; this process cannot resume motion."""
+
+
 @dataclass(frozen=True)
 class RightArmSafetyConfig:
     """Conservative limits for the initial right-arm software baseline."""
@@ -96,6 +101,7 @@ class RightArmSafetyConfig:
     # kinematic-only and rejects the entire interpolated command path before
     # any vendor motion method is called.
     table_collision_guard: D3TableCollisionGuard | None = None
+    table_hazard_latch_path: Path | None = None
     log_path: Path | None = None
 
 
@@ -189,6 +195,7 @@ class D3RightArmSafetyAdapter:
         self._last_tracking_target: tuple[float, ...] | None = None
         self._right_joint_limits: tuple[tuple[float, float], ...] | None = None
         self._closed = False
+        self._table_hazard_latched = False
         self._log_lock = threading.Lock()
         self._log_stream: TextIO | None = None
         self._log_last_flush_monotonic = time.monotonic()
@@ -241,6 +248,69 @@ class D3RightArmSafetyAdapter:
             if not hot_path or now - self._log_last_flush_monotonic >= 1.0:
                 self._log_stream.flush()
                 self._log_last_flush_monotonic = now
+
+    def record_event(self, event: str, **payload: Any) -> None:
+        """Persist a low-rate diagnostic event without sending a command."""
+        self._log(event, **payload)
+
+    def _assert_table_not_latched(self) -> None:
+        path = self._config.table_hazard_latch_path
+        if self._table_hazard_latched or (path is not None and path.exists()):
+            self._table_hazard_latched = True
+            raise LatchedTableHazard(
+                f"D3 table hazard lockout is active ({path}); no motion is allowed. "
+                "A trained operator must secure the brake-free arm, power down, "
+                "recover it manually and inspect the scene before clearing the latch."
+            )
+
+    def _latch_table_hazard(self, collision: Any, target: tuple[float, ...]) -> None:
+        """Persist a fail-closed software lockout before stopping the task."""
+        self._table_hazard_latched = True
+        path = self._config.table_hazard_latch_path
+        latch_error: Exception | None = None
+        try:
+            if path is not None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                record = {
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                    "reason": "predicted_table_collision",
+                    "target_joint_rad": list(target),
+                    "collision_joint_rad": list(collision.joint_position_rad),
+                    "collision_bodies": list(collision.body_names),
+                    "recovery": "Secure arm before power-off; manually restore a clear pose; inspect before removing this latch.",
+                }
+                try:
+                    with path.open("x", encoding="utf-8") as stream:
+                        json.dump(record, stream, ensure_ascii=False, indent=2)
+                        stream.write("\n")
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                except FileExistsError:
+                    pass
+        except Exception as exc:
+            latch_error = exc
+        finally:
+            # D3 has no joint brakes.  Stop the controller task but never cut
+            # servo power automatically: loss of torque can cause a fall.
+            self._motion_armed = False
+            self._tracking_active = False
+            if self._config.global_task_stop_verified:
+                try:
+                    result = self._client.task_stop()
+                    self._log("table_hazard_task_stop", result=result)
+                    if result != 1:
+                        raise SafetyViolation(f"vendor task_stop returned {result!r}")
+                except Exception as exc:
+                    if latch_error is None:
+                        latch_error = exc
+        if latch_error is not None:
+            raise LatchedTableHazard(
+                f"table hazard stopped motion, but lockout persistence or task_stop failed: {latch_error}"
+            ) from latch_error
+        raise LatchedTableHazard(
+            f"predicted collision with inflated table block ({', '.join(collision.body_names)}); "
+            f"task stopped and motion locked at {path}"
+        )
 
     def read_snapshot(self) -> RightArmSnapshot:
         """Read feedback for diagnostics; this method never sends a command.
@@ -327,6 +397,7 @@ class D3RightArmSafetyAdapter:
 
     def arm_motion(self) -> RightArmSnapshot:
         """Run live preflight and explicitly permit one or more right-arm commands."""
+        self._assert_table_not_latched()
         if self._closed:
             raise SafetyViolation("adapter is closed.")
         snapshot = self.read_snapshot()
@@ -381,6 +452,7 @@ class D3RightArmSafetyAdapter:
         the boundary and is unsuitable for protecting a short wrist-camera
         USB cable.
         """
+        self._assert_table_not_latched()
         target = _finite_vector(target_rad, "right-arm target")
         min_x = self._config.min_flange_x_m
         if min_x is not None:
@@ -433,25 +505,25 @@ class D3RightArmSafetyAdapter:
             )
             collision = table_guard.first_path_collision(reference, target)
             if collision is not None:
-                self._log(
-                    "right_table_collision_target_rejected",
-                    target_rad=target,
-                    collision_path_fraction=collision.path_fraction,
-                    collision_bodies=collision.body_names,
-                    collision_joint_position_rad=collision.joint_position_rad,
-                    table_near_x_m=table_guard.config.near_x_m,
-                    table_top_z_m=table_guard.config.top_z_m,
-                    table_safety_margin_m=table_guard.config.safety_margin_m,
-                )
-                bodies = ", ".join(collision.body_names)
-                raise RecoverableTargetViolation(
-                    "right-arm path enters the inflated table block at "
-                    f"{collision.path_fraction:.0%}; colliding bodies: {bodies}."
-                )
+                try:
+                    self._log(
+                        "right_table_collision_target_rejected",
+                        target_rad=target,
+                        collision_path_fraction=collision.path_fraction,
+                        collision_bodies=collision.body_names,
+                        collision_joint_position_rad=collision.joint_position_rad,
+                        table_near_x_m=table_guard.config.near_x_m,
+                        table_top_z_m=table_guard.config.top_z_m,
+                        table_safety_margin_m=table_guard.config.safety_margin_m,
+                    )
+                finally:
+                    # Logging failure must not bypass the stop and latch.
+                    self._latch_table_hazard(collision, target)
         return target
 
     def move_joint(self, target_rad: Iterable[float], *, duration_s: float) -> RightArmSnapshot:
         """Send one right-arm point-to-point command after a fresh safety check."""
+        self._assert_table_not_latched()
         if not self._motion_armed:
             raise SafetyViolation("motion is not armed; call arm_motion() after preflight.")
         if not math.isfinite(duration_s) or duration_s < self._config.minimum_move_duration_s:
@@ -477,8 +549,11 @@ class D3RightArmSafetyAdapter:
         )
         return after
 
-    def track_joint(self, target_rad: Iterable[float]) -> tuple[float, ...]:
+    def track_joint(
+        self, target_rad: Iterable[float], *, synchronized_path: bool = False
+    ) -> tuple[float, ...]:
         """Transmit one right-arm tracking target when continuous control is enabled."""
+        self._assert_table_not_latched()
         if not self._config.tracking_enabled:
             raise SafetyViolation("tracking is disabled in the safety configuration.")
         if not self._config.global_task_stop_verified:
@@ -551,7 +626,14 @@ class D3RightArmSafetyAdapter:
                         scale = (hard - directional_lead) / (hard - soft)
                 scales.append(scale)
                 governed.append(previous + increment * scale)
-            target = tuple(governed)
+            if synchronized_path:
+                common_scale = min(scales)
+                target = tuple(
+                    previous + (requested - previous) * common_scale
+                    for requested, previous in zip(requested_target, self._last_tracking_target)
+                )
+            else:
+                target = tuple(governed)
             if min(scales) < 1.0 - 1e-9:
                 self._log(
                     "right_track_joint_feedback_governed",
@@ -569,6 +651,11 @@ class D3RightArmSafetyAdapter:
             error > tolerance
             for error, tolerance in zip(governed_errors, self._max_joint_step_rad)
         ):
+            if synchronized_path:
+                raise SafetyViolation(
+                    "synchronized return exceeded the feedback-lead window; "
+                    "stopping instead of bending the preflighted path"
+                )
             # In a continuous stream, a fast operator target can legitimately
             # lead physical feedback.  Saturate that lead instead of dropping
             # the whole control session; malformed and out-of-limit targets
@@ -586,6 +673,11 @@ class D3RightArmSafetyAdapter:
                 feedback_rad=feedback,
                 largest_error_rad=largest_step,
             )
+        # Per-joint feedback governing can bend a prevalidated joint path.
+        # Recheck the exact command that will be sent to the vendor SDK.
+        if target != requested_target:
+            self.validate_workspace_target(target, reference_rad=self._last_tracking_target)
+        self.validate_workspace_target(target, reference_rad=feedback)
         result = self._client.track_right_joint(list(target), -1.0)
         if result != 1:
             self.disarm_motion("vendor_track_right_joint_rejected")
@@ -623,6 +715,7 @@ class D3RightArmSafetyAdapter:
         permits a command while the same explicit live-session preflight that
         arms right-arm tracking remains valid.
         """
+        self._assert_table_not_latched()
         if not self._motion_armed:
             raise SafetyViolation("motion is not armed; call arm_motion() after preflight.")
         if not math.isfinite(opening_m) or not math.isfinite(force_n):
