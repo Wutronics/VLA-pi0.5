@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+import time
 from threading import Lock
 
 import numpy as np
@@ -45,6 +46,14 @@ class ExoButtonMappingTest(unittest.TestCase):
         self.assertEqual(int(latch.consume()[1]), 1)
         self.assertEqual(int(latch.consume()[1]), 0)
 
+    def test_button_held_at_usb_connection_is_not_a_new_press(self) -> None:
+        latch = ButtonEdgeLatch()
+        latch.update(0b1111, 0b1011)  # right blue held on first packet
+        self.assertEqual(int(latch.consume()[6]), 0)
+        latch.update(0b1111, 0b1111)
+        latch.update(0b1111, 0b1011)
+        self.assertEqual(int(latch.consume()[6]), 1)
+
     def test_read_exposes_only_seven_fk_encoder_joints_per_arm(self) -> None:
         reader = ExoReader.__new__(ExoReader)
         reader.ZERO_OFFSETS_LEFT = np.zeros(7, dtype=np.float32)
@@ -65,6 +74,8 @@ class ExoButtonMappingTest(unittest.TestCase):
             arm_joint_left_rad=[float(index) for index in range(8)],
             arm_joint_right_rad=[float(index + 10) for index in range(8)],
         )
+        reader._last_received_monotonic = time.monotonic()
+        reader._stale_timeout_s = 0.75
 
         frame = reader.read()
 
@@ -74,6 +85,9 @@ class ExoButtonMappingTest(unittest.TestCase):
         self.assertEqual(frame["raw_right_joint_rad"].shape, (7,))
         self.assertEqual(frame["raw_right_joint_rad"].tolist(), list(range(10, 17)))
         self.assertEqual(frame["action"].shape, (14,))
+
+        reader._last_received_monotonic = time.monotonic() - 2.0
+        self.assertIsNone(reader.read())
 
 
 if __name__ == "__main__":

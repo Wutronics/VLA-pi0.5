@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -183,6 +184,43 @@ class D3EpisodeCycleTest(unittest.TestCase):
         controller._adapter.validate_workspace_target.assert_called_once()
         controller._stream_to_startup_target.assert_not_called()
         controller._adapter.stop_motion.assert_called_once_with("episode_return_failed")
+
+    def test_lost_exoskeleton_stream_stops_and_locks_recording(self):
+        recorder = ExoTeleopRecorder.__new__(ExoTeleopRecorder)
+        recorder.state = recorder.State.RECORDING
+        recorder.exo_stale_timeout_s = 0.75
+        recorder._last_exo_seen_monotonic = 0.0
+        recorder._exo_lock = threading.Lock()
+        recorder._latest_exo_data = {"action": np.zeros(14)}
+        recorder.robot_ctrl = Mock()
+        recorder._save_current_episode = Mock()
+        recorder._event = Mock()
+        recorder._publish_dashboard = Mock()
+
+        recorder._handle_missing_exo(2.0)
+
+        recorder.robot_ctrl.stop_motion.assert_called_once_with("exoskeleton_telemetry_lost")
+        recorder._save_current_episode.assert_called_once_with(2.0)
+        self.assertEqual(recorder.state, recorder.State.IDLE)
+        self.assertIsNone(recorder._latest_exo_data)
+
+    def test_home_reconnects_without_motion(self):
+        recorder = ExoTeleopRecorder.__new__(ExoTeleopRecorder)
+        recorder.state = recorder.State.HOME
+        recorder.episode_cycle_enabled = True
+        recorder.exo_stale_timeout_s = 0.75
+        recorder._last_exo_seen_monotonic = 0.0
+        recorder._next_exo_reconnect_monotonic = 0.0
+        recorder._exo_lock = threading.Lock()
+        recorder._latest_exo_data = None
+        recorder.robot_ctrl = Mock()
+        recorder._attempt_exo_reconnect = Mock()
+        recorder._publish_dashboard = Mock()
+
+        recorder._handle_missing_exo(2.0)
+
+        recorder._attempt_exo_reconnect.assert_called_once_with(2.0)
+        recorder.robot_ctrl.stop_motion.assert_not_called()
 
 
 if __name__ == "__main__":

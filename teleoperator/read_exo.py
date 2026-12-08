@@ -74,9 +74,16 @@ class ButtonEdgeLatch:
     def __init__(self) -> None:
         self._previous = np.zeros(8, dtype=np.int64)
         self._pending = np.zeros(8, dtype=np.int64)
+        self._initialized = False
 
     def update(self, left_mask: int, right_mask: int) -> None:
         current = decode_buttons(left_mask, right_mask)
+        if not self._initialized:
+            # The first packet establishes the button baseline. A button
+            # already held during a USB reconnect must not start a recording.
+            self._previous = current
+            self._initialized = True
+            return
         self._pending = np.maximum(self._pending, (current == 1) & (self._previous == 0))
         self._previous = current
 
@@ -119,6 +126,10 @@ class ExoReader:
 
         self._client = None
         self._latest = None
+        self._last_received_monotonic = None
+        self._stale_timeout_s = float(exo_cfg.get("stale_timeout_s", 0.75))
+        if not np.isfinite(self._stale_timeout_s) or self._stale_timeout_s <= 0:
+            raise ValueError("exo.stale_timeout_s must be finite and positive")
         self._telemetry_lock = Lock()
         self._button_edges = ButtonEdgeLatch()
 
@@ -130,6 +141,7 @@ class ExoReader:
         def _cb(snap: TelemetrySnapshot):
             with self._telemetry_lock:
                 self._latest = snap
+                self._last_received_monotonic = time.monotonic()
                 self._button_edges.update(
                     int(snap.joystick_left[2]), int(snap.joystick_right[2])
                 )
@@ -142,6 +154,10 @@ class ExoReader:
         """读取最新一帧外骨骼数据, 返回 None 表示还没数据."""
         with self._telemetry_lock:
             snap = self._latest
+            received = self._last_received_monotonic
+            if received is None or time.monotonic() - received > self._stale_timeout_s:
+                self._button_edges.consume()
+                return None
             button_press_event = self._button_edges.consume()
         if snap is None:
             return None
@@ -204,6 +220,11 @@ class ExoReader:
             "button_press_event": button_press_event,
             "red_button_event": bool(button_press_event[1] or button_press_event[5]),
         }
+
+    def telemetry_age_s(self) -> float:
+        with self._telemetry_lock:
+            received = self._last_received_monotonic
+        return float("inf") if received is None else time.monotonic() - received
 
     def close(self):
         if self._client:

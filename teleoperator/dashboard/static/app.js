@@ -64,6 +64,9 @@ function render(payload) {
   const collection = payload.collection || {};
   const state = collection.state || 'IDLE';
   setBadge(el('state'), state, state === 'TELEOP' || state === 'RECORDING');
+  const exo = payload.exoskeleton || {};
+  const exoAgeMs = Number.isFinite(exo.telemetry_age_s) ? ` · ${number(exo.telemetry_age_s * 1000, 0, ' ms')}` : '';
+  setBadge(el('exo-status'), exo.connected ? `外骨骼已连接${exoAgeMs}` : '外骨骼遥测中断', Boolean(exo.connected));
   el('collection-metrics').innerHTML = [
     metric('Episode', collection.episode_index), metric('本段帧数', collection.frame_count),
     metric('本段时长', number(collection.elapsed_s, 1, ' s')), metric('实际 FPS', number(collection.actual_fps, 1)),
@@ -82,7 +85,6 @@ function render(payload) {
     ? `D3 已连接 · 伺服${rightStatus.servo === 1 ? '已使能' : '未知'} · ${rightStatus.fsm_state || '模式未知'}`
     : (robot.error || (robot.connection === 'dry_run' ? 'DRY RUN' : 'D3 未连接'));
   setBadge(el('robot-health'), robotLabel, healthy);
-  const exo = payload.exoskeleton || {};
   const rows = Array.from({length: 7}, (_, i) => {
     const action = (exo.right_action_rad || [])[i];
     const command = (robot.command_joint_rad || [])[i];

@@ -98,6 +98,16 @@ class ExoTeleopRecorder:
         self.episode_cycle_enabled = bool(self.config.get("episode_cycle", {}).get("enabled", False))
         if self.episode_cycle_enabled and self.ROBOT_TYPE != "d3_right":
             raise ValueError("episode_cycle currently supports only the D3 right arm")
+        exo_cfg = self.config.get("exo", {})
+        self.exo_stale_timeout_s = float(exo_cfg.get("stale_timeout_s", 0.75))
+        self.exo_frame_max_age_s = float(exo_cfg.get("frame_max_age_s", 0.25))
+        self.exo_reconnect_interval_s = float(exo_cfg.get("reconnect_interval_s", 2.0))
+        if not all(np.isfinite(value) and value > 0 for value in (
+            self.exo_stale_timeout_s,
+            self.exo_frame_max_age_s,
+            self.exo_reconnect_interval_s,
+        )) or self.exo_frame_max_age_s > self.exo_stale_timeout_s:
+            raise ValueError("invalid exoskeleton freshness/reconnect intervals")
 
         # ========== 业务状态变量 ==========
         self.state = self.State.IDLE
@@ -141,6 +151,9 @@ class ExoTeleopRecorder:
         # 外骨骼数据缓存 + 线程锁（解决串口多线程争抢问题）
         self._exo_lock = threading.Lock()
         self._latest_exo_data = None
+        self._last_exo_seen_monotonic = time.perf_counter()
+        self._next_exo_reconnect_monotonic = 0.0
+        self._exo_reconnect_pending = False
 
     def _event(self, message: str) -> None:
         """Record a concise operator-visible event without changing control flow."""
@@ -322,6 +335,13 @@ class ExoTeleopRecorder:
                 next_tick = self._record_last_tick + sample_dt
                 if now >= next_tick:
                     try:
+                        if (
+                            self.exo is not None
+                            and hasattr(self.exo, "telemetry_age_s")
+                            and self.exo.telemetry_age_s() > self.exo_frame_max_age_s
+                        ):
+                            self._record_last_tick = next_tick
+                            continue
                         robot_joints = self.robot_ctrl.get_joint_state()
                         if len(robot_joints) != self.NUM_JOINTS:
                             raise ValueError(
@@ -426,6 +446,11 @@ class ExoTeleopRecorder:
             },
             "exoskeleton": {
                 "connected": exo_data is not None,
+                "telemetry_age_s": (
+                    self.exo.telemetry_age_s()
+                    if self.exo is not None and hasattr(self.exo, "telemetry_age_s")
+                    else None
+                ),
                 "right_action_rad": right_action,
                 "right_joint_raw_rad": right_raw,
                 "red_button": bool(exo_data.get("red_button")) if exo_data else False,
@@ -535,6 +560,43 @@ class ExoTeleopRecorder:
         # Discard button edges pressed during the blocking return motion.
         self.exo.read()
 
+    def _attempt_exo_reconnect(self, now: float) -> None:
+        """Reconnect only while HOME, where no teleop motion is authorized."""
+        self._next_exo_reconnect_monotonic = now + self.exo_reconnect_interval_s
+        print("[外骨骼] 遥测超时，尝试重新连接 USB 串口")
+        self._event("外骨骼遥测超时，正在重新连接 USB")
+        try:
+            self.exo.close()
+            candidate = ExoReader(exo_cfg=self.config["exo"])
+            candidate.open()
+        except Exception as exc:
+            print(f"[外骨骼] 重连失败：{exc}")
+            self._event(f"外骨骼重连失败：{exc}")
+            return
+        self.exo = candidate
+        self._exo_reconnect_pending = True
+        print("[外骨骼] 串口已重新打开，等待新遥测")
+
+    def _handle_missing_exo(self, now: float) -> None:
+        with self._exo_lock:
+            self._latest_exo_data = None
+        if now - self._last_exo_seen_monotonic >= self.exo_stale_timeout_s:
+            if self.state in (self.State.TELEOP, self.State.RECORDING):
+                self.robot_ctrl.stop_motion("exoskeleton_telemetry_lost")
+                if self.state == self.State.RECORDING:
+                    self._save_current_episode(now)
+                self.state = self.State.IDLE
+                self._event("外骨骼 USB 遥测中断；已停机并锁定下一段")
+                print("[外骨骼] 遥测中断；已停止遥操，检查 USB 后重启程序")
+                self._publish_dashboard(None, now, force=True)
+            elif (
+                self.episode_cycle_enabled
+                and self.state == self.State.HOME
+                and now >= self._next_exo_reconnect_monotonic
+            ):
+                self._attempt_exo_reconnect(now)
+        self._publish_dashboard(None, now)
+
     def joystick_to_vel(self, raw_x: int, raw_y: int, dead_zone: int = 60):
         """
         外骨骼摇杆原始坐标 -> 底盘线速度v(m/s)、角速度w(rad/s)
@@ -601,9 +663,15 @@ class ExoTeleopRecorder:
 
                 self.robot_ctrl.tick()
                 if exo_data is None:
-                    time.sleep(0.001)
+                    self._handle_missing_exo(time.perf_counter())
+                    time.sleep(0.01)
                     continue
                 now = time.perf_counter()
+                self._last_exo_seen_monotonic = now
+                if self._exo_reconnect_pending:
+                    self._exo_reconnect_pending = False
+                    self._event("外骨骼 USB 已恢复；等待蓝键开始下一段")
+                    print("[外骨骼] 新遥测已到达，蓝键可继续使用")
 
                 # 更新全局外骨骼缓存（线程安全）
                 with self._exo_lock:

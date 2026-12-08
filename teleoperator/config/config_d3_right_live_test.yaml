@@ -219,6 +219,11 @@ episode_cycle:
 exo:
   port: auto
   baudrate: 2000000
+  # USB re-enumeration invalidates the old serial handle. Only HOME reconnects
+  # automatically; during teleop/recording, loss stops motion and locks out.
+  stale_timeout_s: 0.75
+  frame_max_age_s: 0.25
+  reconnect_interval_s: 2.0
   red_button_mask: 0x0002
   clip_actions: false
   # Qnbot Exo Std (device_type 0x0101) official Xacro geometry. Both
