@@ -15,6 +15,10 @@ import sys
 
 for port in (8765, 8766):
     with socket.socket() as sock:
+        # Match the dashboard server's bind behavior.  Without SO_REUSEADDR,
+        # recently closed localhost connections in TIME_WAIT look like a live
+        # collector and block an immediate restart.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind(("127.0.0.1", port))
         except OSError as exc:
