@@ -1072,6 +1072,68 @@ class D3RightArmController(BaseRobotController):
         self._adapter.disarm_motion("startup_trajectory_completed")
         print("[D3] 初始化示教轨迹完成，等待红键捕获遥操作参考姿态")
 
+    def is_at_collection_ready(self) -> bool:
+        """Check the measured arm, not the last commanded target."""
+        if not self._startup_trajectory:
+            raise SafetyViolation("collection cycle requires a configured startup trajectory")
+        current = np.asarray(self.get_joint_state()[:7], dtype=np.float64)
+        target = self._startup_trajectory[-1][1]
+        return bool(np.max(np.abs(current - target)) <= self._startup_trajectory_tolerance_rad)
+
+    def return_to_collection_ready(self) -> None:
+        """Return to P3 only if the entire direct joint path is collision-free."""
+        if not self._startup_trajectory:
+            raise SafetyViolation("collection cycle requires a configured startup trajectory")
+        target = self._startup_trajectory[-1][1]
+        if self._adapter is None:
+            if not self.dry_run:
+                raise SafetyViolation("live D3 adapter is unavailable")
+            self._dry_state = target.copy()
+            self._latest_command = target.copy()
+            return
+        try:
+            if self._gripper_enabled:
+                opening_m = self._adapter.read_right_gripper()
+                minimum_opening_m = float(self.cfg.get("episode_return_min_gripper_opening_m", 0.070))
+                if not math.isfinite(minimum_opening_m) or minimum_opening_m < 0.0 or minimum_opening_m > self._gripper_max_m:
+                    raise SafetyViolation("episode return gripper opening threshold is invalid")
+                if not math.isfinite(opening_m) or opening_m < minimum_opening_m:
+                    raise SafetyViolation(
+                        f"release the object before auto-return: gripper opening "
+                        f"{opening_m:.3f} m < {minimum_opening_m:.3f} m"
+                    )
+            snapshot = self._adapter.arm_motion()
+            current = np.asarray(snapshot.right_joint_position_rad, dtype=np.float64)
+            # Preflight the *whole* return path before issuing even one step.
+            # Validate intermediate flange X as well as every mesh/table
+            # segment; validating only the endpoint misses a rearward arc.
+            samples = max(1, math.ceil(
+                float(np.max(np.abs(target - current))) / math.radians(2.0)
+            ))
+            previous = current
+            for index in range(1, samples + 1):
+                waypoint = current + (target - current) * (index / samples)
+                self._adapter.validate_workspace_target(
+                    waypoint.tolist(), reference_rad=previous.tolist()
+                )
+                previous = waypoint
+            # The tracking adapter also validates every actual command.
+            if np.max(np.abs(current - target)) > self._startup_trajectory_tolerance_rad:
+                self._stream_to_startup_target(
+                    target,
+                    label="episode_return_P3_ready",
+                    frequency_hz=self._startup_trajectory_frequency_hz,
+                    timeout_s=float(self.cfg.get("episode_return_timeout_s", 45.0)),
+                    tolerance_rad=self._startup_trajectory_tolerance_rad,
+                    max_step_rad=self._startup_trajectory_max_step_rad,
+                    max_velocity_rad_s=self._startup_trajectory_max_velocity_rad_s,
+                    max_acceleration_rad_s2=self._startup_trajectory_max_acceleration_rad_s2,
+                )
+        except Exception:
+            self._adapter.stop_motion("episode_return_failed")
+            raise
+        self._adapter.disarm_motion("episode_return_completed")
+
     def set_joint_target(self, left_target, right_target, duration, frequency):
         del left_target, duration, frequency
         requested = self._map_target(right_target)

@@ -15,9 +15,12 @@ import threading
 from pathlib import Path
 import yaml
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from read_exo import ExoReader
-# from read_robot import RobotReader
-from robot_base import BaseRobotController
+try:
+    from .read_exo import ExoReader
+    from .robot_base import BaseRobotController
+except ImportError:  # direct execution through teleoperator/main.py
+    from read_exo import ExoReader
+    from robot_base import BaseRobotController
 import numpy as np
 
 try:  # Supports both `python teleoperator/main.py` and `python -m teleoperator.main`.
@@ -31,14 +34,23 @@ except ImportError:  # pragma: no cover - module execution path
 def create_robot_controller(robot_cfg: dict) -> BaseRobotController:
     robot_type = robot_cfg["type"]
     if robot_type == "xoip":
-        from robot_impl.xoip_robot import XoipRobotController
+        try:
+            from .robot_impl.xoip_robot import XoipRobotController
+        except ImportError:
+            from robot_impl.xoip_robot import XoipRobotController
         return XoipRobotController(robot_cfg)
     # 后续扩展示例
     elif robot_type == "gr3":
-        from robot_impl.gr3_robot import Gr3RobotController
+        try:
+            from .robot_impl.gr3_robot import Gr3RobotController
+        except ImportError:
+            from robot_impl.gr3_robot import Gr3RobotController
         return Gr3RobotController(robot_cfg)
     elif robot_type == "d3_right":
-        from robot_impl.d3_right_robot import D3RightArmController
+        try:
+            from .robot_impl.d3_right_robot import D3RightArmController
+        except ImportError:
+            from robot_impl.d3_right_robot import D3RightArmController
         return D3RightArmController(robot_cfg)
     # elif robot_type == "can":
     #     return CanRobotController(robot_cfg)
@@ -53,6 +65,7 @@ class ExoTeleopRecorder:
         HOME = "HOME"           # 归位完成
         TELEOP = "TELEOP"       # 遥操作开启
         RECORDING = "RECORDING" # 遥操作+录制
+        RETURNING = "RETURNING" # 保存后自动回准备位
 
     def __init__(self, config_path: str = "config/config.yaml"):
         # 加载配置
@@ -82,6 +95,9 @@ class ExoTeleopRecorder:
         self.HOME_LEFT = self.config.get("HOME_LEFT", [0.0] * 7)
         self.HOME_RIGHT = self.config.get("HOME_RIGHT", [0.0] * 7)
         self.ROBOT_TYPE = self.config.get("ROBOT_TYPE", self.config["robot"]["type"])
+        self.episode_cycle_enabled = bool(self.config.get("episode_cycle", {}).get("enabled", False))
+        if self.episode_cycle_enabled and self.ROBOT_TYPE != "d3_right":
+            raise ValueError("episode_cycle currently supports only the D3 right arm")
 
         # ========== 业务状态变量 ==========
         self.state = self.State.IDLE
@@ -119,6 +135,7 @@ class ExoTeleopRecorder:
         self._recorder_thread = None
         self._thread_running = False        # 线程总运行开关
         self._is_recording = False          # 录制使能（主线程控制）
+        self._recording_lock = threading.Lock()
         self._record_last_tick = 0.0
 
         # 外骨骼数据缓存 + 线程锁（解决串口多线程争抢问题）
@@ -338,10 +355,14 @@ class ExoTeleopRecorder:
                                 print(f"[帧数据校验失败] {err}")
                                 continue
                             t_add = time.perf_counter()
-                            self.dataset.add_frame(frame_data)
-                            cost_ms = (time.perf_counter() - t_add) * 1000
-                            self.add_frame_times.append(cost_ms)
-                            self.frame_count += 1
+                            with self._recording_lock:
+                                # A blue/red stop can arrive while cameras are
+                                # being read. Never append after save_episode.
+                                if self._is_recording:
+                                    self.dataset.add_frame(frame_data)
+                                    cost_ms = (time.perf_counter() - t_add) * 1000
+                                    self.add_frame_times.append(cost_ms)
+                                    self.frame_count += 1
                         # 关键：使用理论时刻推进，不用当前now
                         self._record_last_tick = next_tick
                     except Exception as e:
@@ -464,8 +485,55 @@ class ExoTeleopRecorder:
         print(f"\n{'='*60}")
         print(f"  外骨骼遥操作 + 子线程异步录制")
         print(f"{'='*60}")
-        print(f"⚪白色按键：归位 | 🔴红色按键：遥操作开关 | 🔵蓝色按键：录制开关")
+        if self.episode_cycle_enabled:
+            print("🔵蓝键：从 P3 开始录制/结束保存并回 P3；🔴红键：中止跟随（不自动回位）")
+        else:
+            print(f"⚪白色按键：归位 | 🔴红色按键：遥操作开关 | 🔵蓝色按键：录制开关")
         print(f"Ctrl+C 安全退出程序\n")
+
+    def _capture_teleop_reference(self, exo_data: dict) -> None:
+        action = exo_data["action"]
+        left_target = action[:7].tolist()
+        right_target = action[7:].tolist()
+        if getattr(self.robot_ctrl, "uses_raw_right_exoskeleton", False):
+            right_target = np.asarray(exo_data["raw_right_joint_rad"], dtype=np.float64).tolist()
+        self.robot_ctrl.align_for_teleop(left_target, right_target, duration=2.0, frequency=100)
+        self.robot_ctrl.capture_gripper_reference(exo_data["joystick"])
+
+    def _save_current_episode(self, now: float) -> None:
+        with self._recording_lock:
+            self._is_recording = False
+            if self.frame_count > 0:
+                self.dataset.save_episode()
+                elapsed = now - self.t0
+                fps_real = self.frame_count / elapsed if elapsed > 0 else 0.0
+                print(f"\n[■] Episode {self.episode_idx} 保存 | 帧数:{self.frame_count} 实际fps:{fps_real:.1f}")
+                self._event(f"保存 Episode {self.episode_idx}：{self.frame_count} 帧")
+                self.episode_idx += 1
+            else:
+                print("[■] 本段没有有效帧；未创建空 Episode")
+                self._event("本段没有有效帧，未保存空 Episode")
+            self.frame_count = 0
+
+    def _return_after_episode(self) -> None:
+        self.state = self.State.RETURNING
+        self._event("正在安全回到 P3_ready；遥操和录制已关闭")
+        self._publish_dashboard(None, time.perf_counter(), force=True)
+        print("[D3] 保存完成，检查回 P3_ready 的完整路径并低速回位")
+        try:
+            self.robot_ctrl.return_to_collection_ready()
+        except Exception as exc:
+            self.state = self.State.IDLE
+            self._event(f"自动回位失败，已锁定下一段：{exc}")
+            print(f"[D3] 自动回位失败，禁止下一段录制：{exc}")
+            self._publish_dashboard(None, time.perf_counter(), force=True)
+            return
+        self.state = self.State.HOME
+        self._event("已回到 P3_ready；等待蓝键开始下一段")
+        print("[D3] 已回到 P3_ready；等待蓝键开始下一段")
+        self._publish_dashboard(None, time.perf_counter(), force=True)
+        # Discard button edges pressed during the blocking return motion.
+        self.exo.read()
 
     def joystick_to_vel(self, raw_x: int, raw_y: int, dead_zone: int = 60):
         """
@@ -586,26 +654,19 @@ class ExoTeleopRecorder:
                     if self.state == self.State.IDLE:
                         print("[🔴] ⚠ 先归位！")
                     elif self.state == self.State.HOME:
-                        action = exo_data["action"]
-                        left_target = action[:7].tolist()
-                        right_target = action[7:].tolist()
-                        if getattr(self.robot_ctrl, "uses_raw_right_exoskeleton", False):
-                            right_target = np.asarray(
-                                exo_data["raw_right_joint_rad"], dtype=np.float64
-                            ).tolist()
-                        if self.robot_ctrl.alignment_moves_robot:
-                            print("[🔴] 平滑对齐初始姿态...")
+                        if self.episode_cycle_enabled:
+                            print("[🔴] 循环采集模式请用蓝键开始；红键不接管机械臂")
                         else:
-                            print("[🔴] 捕获外骨骼/机器人参考姿态...")
-                        self.robot_ctrl.align_for_teleop(
-                            left_target, right_target, duration=2.0, frequency=100
-                        )
-                        self.robot_ctrl.capture_gripper_reference(exo_data["joystick"])
-                        if self.robot_ctrl.alignment_moves_robot:
-                            time.sleep(3)
-                        self.state = self.State.TELEOP
-                        print("[🔴] 进入遥操作")
-                        self._event("进入遥操作")
+                            if self.robot_ctrl.alignment_moves_robot:
+                                print("[🔴] 平滑对齐初始姿态...")
+                            else:
+                                print("[🔴] 捕获外骨骼/机器人参考姿态...")
+                            self._capture_teleop_reference(exo_data)
+                            if self.robot_ctrl.alignment_moves_robot:
+                                time.sleep(3)
+                            self.state = self.State.TELEOP
+                            print("[🔴] 进入遥操作")
+                            self._event("进入遥操作")
                     elif self.state == self.State.TELEOP:
                         self.robot_ctrl.stop_motion("red_button_teleop_exit")
                         self.state = (
@@ -617,32 +678,45 @@ class ExoTeleopRecorder:
                         self._event("退出遥操作")
                     elif self.state == self.State.RECORDING:
                         # 停止录制
-                        self._is_recording = False
-                        if self.frame_count > 0:
-                            self.dataset.save_episode()
-                            print(f"\n[■] Episode {self.episode_idx} 保存，总帧数：{self.frame_count}")
-                            self.episode_idx += 1
-                        self.frame_count = 0
                         self.robot_ctrl.stop_motion("red_button_recording_exit")
+                        self._save_current_episode(now)
                         self.state = (
                             self.State.HOME
-                            if not self.robot_ctrl.requires_home
+                            if not self.robot_ctrl.requires_home and not self.episode_cycle_enabled
                             else self.State.IDLE
                         )
                         print("[🔴] 停止录制，退出遥操作")
-                        self._event("停止录制并退出遥操作")
+                        self._event("红键停止录制；未自动回位" if self.episode_cycle_enabled else "停止录制并退出遥操作")
                 self.prev_teleop_btn = teleop_btn
 
                 # ========== 蓝色按钮：录制启停 ==========
                 if record_btn and not self.prev_record_btn:
-                    if self.state == self.State.TELEOP:
+                    if self.state == self.State.TELEOP or (
+                        self.episode_cycle_enabled and self.state == self.State.HOME
+                    ):
                         # 开启录制
-                        if self.camera_required_unavailable:
+                        cameras_unhealthy = bool(
+                            self.camera_broker
+                            and any(
+                                not camera["healthy"]
+                                for camera in self.camera_broker.status().values()
+                            )
+                        )
+                        if self.camera_required_unavailable or cameras_unhealthy:
                             print("[🔵] 摄像头未就绪，拒绝开始会产生缺失图像的 Episode")
                             self._event("拒绝开始录制：至少一路配置摄像头未就绪")
                             self.prev_record_btn = record_btn
                             self._publish_dashboard(exo_data, now, force=True)
                             continue
+                        if self.episode_cycle_enabled:
+                            if not self.robot_ctrl.is_at_collection_ready():
+                                print("[🔵] 右臂不在 P3_ready，拒绝开始 Episode")
+                                self._event("拒绝开始：右臂不在 P3_ready")
+                                self.prev_record_btn = record_btn
+                                continue
+                            # Each episode starts with a fresh exoskeleton and
+                            # gripper reference; the prior mapping is discarded.
+                            self._capture_teleop_reference(exo_data)
                         if self.dataset is None:
                             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                             out_path = Path(f"{self.OUTPUT_ROOT}_{stamp}")
@@ -659,32 +733,39 @@ class ExoTeleopRecorder:
                             )
                             print(f"\n数据集创建路径：{out_path}")
                         self.state = self.State.RECORDING
-                        self._is_recording = True
-                        self._record_last_tick = time.perf_counter()
-                        self.frame_count = 0
-                        self.skipped_camera_frames = 0
-                        self.add_frame_times.clear()
-                        self.t0 = now
+                        with self._recording_lock:
+                            self._record_last_tick = time.perf_counter()
+                            self.frame_count = 0
+                            self.skipped_camera_frames = 0
+                            self.add_frame_times.clear()
+                            self.t0 = now
+                            self._is_recording = True
                         print(f"[🔵] 开始录制 Episode {self.episode_idx}")
                         self._event(f"开始录制 Episode {self.episode_idx}")
 
                     elif self.state == self.State.RECORDING:
-                        # 关闭录制
-                        self._is_recording = False
-                        if self.frame_count > 0:
-                            self.dataset.save_episode()
-                            elapsed = now - self.t0
-                            fps_real = self.frame_count / elapsed if elapsed > 0 else 0
-                            print(f"\n[■] Episode {self.episode_idx} 保存 | 帧数:{self.frame_count} 实际fps:{fps_real:.1f}")
-                            self._event(f"保存 Episode {self.episode_idx}：{self.frame_count} 帧")
-                            self.episode_idx += 1
-                        self.frame_count = 0
-                        self.state = self.State.TELEOP
-                        print("[🔵] 停止录制，保持遥操作")
-                self.prev_record_btn = record_btn
+                        if self.episode_cycle_enabled:
+                            self.robot_ctrl.stop_motion("blue_button_episode_end")
+                        self._save_current_episode(now)
+                        if self.episode_cycle_enabled:
+                            self._return_after_episode()
+                        else:
+                            self.state = self.State.TELEOP
+                            print("[🔵] 停止录制，保持遥操作")
+                # Latched events are already one-shot press edges. Requiring
+                # an intervening empty read can drop the next episode's press
+                # immediately after a blocking return-to-ready operation.
+                self.prev_record_btn = record_btn if button_events is None else False
 
                 # ========== 遥操作运动下发 ==========
-                if self.state in (self.State.TELEOP, self.State.RECORDING):
+                # In cycle mode the first accepted dataset frame must show
+                # the measured P3 start pose, before any teleop/gripper target.
+                first_frame_pending = (
+                    self.episode_cycle_enabled
+                    and self.state == self.State.RECORDING
+                    and self.frame_count == 0
+                )
+                if self.state in (self.State.TELEOP, self.State.RECORDING) and not first_frame_pending:
                     action = exo_data["action"]
                     left_target = action[:7].tolist()
                     right_target = action[7:].tolist()
@@ -725,10 +806,12 @@ class ExoTeleopRecorder:
             print("\n\n[用户中断，准备退出]")
             self._event("用户中断，正在安全退出")
             # 关闭录制
-            self._is_recording = False
-            if self.state == self.State.RECORDING and self.frame_count > 0:
-                self.dataset.save_episode()
-                print("保存当前录制episode完成")
+            if self.state == self.State.RECORDING:
+                self.robot_ctrl.stop_motion("keyboard_interrupt")
+                self._save_current_episode(time.perf_counter())
+            else:
+                with self._recording_lock:
+                    self._is_recording = False
             if self.dataset is not None:
                 print("finalize数据集...")
                 self.dataset.finalize()

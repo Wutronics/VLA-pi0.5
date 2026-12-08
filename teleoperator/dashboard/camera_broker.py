@@ -138,7 +138,9 @@ class CameraBroker:
     def get_rgb(self, name: str) -> np.ndarray | None:
         with self._lock:
             frame = self._frames.get(name)
-            return None if frame is None else frame.rgb.copy()
+            if frame is None or time.monotonic() - frame.captured_monotonic_s >= 1.0:
+                return None
+            return frame.rgb.copy()
 
     def get_preview(self, name: str) -> tuple[bytes, dict[str, Any]] | None:
         with self._lock:

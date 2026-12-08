@@ -123,6 +123,12 @@ robot:
         # P2f -> P3 的关节插值已用膨胀桌面模型进行 501 点离线审计。
         joint_rad: [-0.436349, -0.284116, 0.378050, -0.926977, -0.453867, -0.107440, 0.285098]
 
+  # Each return is checked against the complete inflated-table path before
+  # motion. It may take longer than a single initialization segment.
+  episode_return_timeout_s: 45.0
+  # Do not carry a grasped object through the automatic return path.
+  episode_return_min_gripper_opening_m: 0.070
+
   # Right-hand CAN gripper. Trigger 512 (released) maps to fully open and
   # 3584 (fully pressed) maps to closed; teleoperation entry itself does not
   # move the gripper.
@@ -207,6 +213,9 @@ BTN_L_BLUE: 2
 # B2 on the right hand has index 6 in L_B0..L_B3,R_B0..R_B3.
 BTN_R_BLUE: 6
 
+episode_cycle:
+  enabled: true
+
 exo:
   port: auto
   baudrate: 2000000
@@ -264,11 +273,17 @@ dashboard:
   status_hz: 5
   preview_fps: 15
 
-# The two collection cameras use stable /dev/v4l/by-id paths rather than a
-# volatile /dev/videoN number.  Recording is rejected if either configured
-# camera is unavailable, so each episode always has both viewpoints.
+# The Orbbec Gemini 336 RGB stream is on its USB interface 1.4; its V4L2
+# color node has no by-id symlink, so use the stable by-path link for this port.
+# The two original WebCamera devices retain their by-id links. Recording
+# requires all three configured viewpoints to provide fresh frames.
 cameras:
   - name: first_person
+    device: /dev/v4l/by-path/pci-0000:00:14.0-usb-0:8:1.4-video-index0
+    width: 640
+    height: 480
+    fps: 30
+  - name: auxiliary
     device: /dev/v4l/by-id/usb-WebCamera_WebCamera_202509021958-video-index0
     width: 640
     height: 480
