@@ -48,6 +48,17 @@ scripts/collect/run_d3_right_dashboard.sh \
 
 数据集会写入 `data/datasets_v3/d3_right_<时间戳>/`。每条合格 episode 应同时包含 `observation.images.first_person`、`observation.images.right_wrist`、`observation.images.auxiliary`、8 维 `observation.state` 与 8 维 `action`。旧数据集中的 `first_person` 对应原 WebCamera；新旧数据集训练时需按视角身份区分。
 
+### 在本机网页回看 Episode
+
+结束采集并等待数据集 finalize 后，在新终端运行：
+
+```bash
+cd /home/ubuntu/wt
+scripts/evaluate/view_d3_dataset_web.sh --episode-index 0
+```
+
+脚本默认选择最新完成的 `data/datasets_v3/d3_right_*` 目录，随后在**这台电脑**的浏览器打开 `http://127.0.0.1:9090`。指定旧会话可加 `--dataset-root /home/ubuntu/wt/data/datasets_v3/d3_right_<时间戳>`；查看另一段可改 `--episode-index`。网页显示三路相机、关节状态和动作曲线；它仅读取本地数据，不连接机械臂或上传 Hugging Face。网页读取使用 PyAV，因为当前环境的默认 TorchCodec 解码依赖不可用。检查而不启动网页可加 `--check-only`。完成观看后在脚本终端按 `Ctrl+C`。
+
 ## 首次受控验收
 
 右扳机静止值已在设备上观测为约 `512`；当前按绝对开度将 `512–3584` 映射为 `0.077–0 m`，与进入遥操作时夹爪原本的位置无关。因此首次正式采集前必须进行一条 5–10 秒、无物体的短轨迹，确认以下事项：
