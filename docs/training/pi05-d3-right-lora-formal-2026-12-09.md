@@ -39,3 +39,24 @@
 - 查询状态：`systemctl --user status pi05-d3-lora-20261209.service`。
 - 跟踪日志：`tail -f outputs/train/pi05_d3_right_lora_formal_20261209_1546.log`。
 - 如需主动中止训练：`systemctl --user stop pi05-d3-lora-20261209.service`。这不会删除已保存的检查点，但未到保存步数的更新不会保留。
+
+## SwanLab 跟踪
+
+训练开始后才增加 SwanLab，因此使用独立日志桥接进程回放并跟踪 LeRobot 标量日志，**不重启训练或读取图像**。桥接器记录 `train/loss`、梯度范数、学习率、吞吐、显存及 `eval/loss`，步数与原训练日志对齐。它只镜像现有日志，不改变优化过程。运行服务为 `pi05-d3-swanlab-20261209.service`，输出目录为本次训练目录下的 `swanlog/`。目前使用 SwanLab `local` 模式，不向云端上传；需要云端查看时先登录 SwanLab，再同步这份本地记录。
+
+本机安装在独立环境 `.venv-swanlab`，不改动正在运行的 LeRobot 环境。SwanLab 0.10.6 的本地面板由 `pi05-d3-swanlab-watch-20261209.service` 托管，地址为 `http://127.0.0.1:5092`；有效实验 ID 为 `k0thl5er`。首次桥接启动时因 SDK 属性变化生成过一个空的失败实验，查看时请选择此有效实验。
+
+```bash
+systemctl --user status pi05-d3-swanlab-20261209.service
+tail -f outputs/train/pi05_d3_right_lora_formal_20261209_1546/swanlab_bridge.log
+```
+
+云端连接由机器持有人在本机终端完成，不要把 API Key 放进仓库、命令参数或聊天消息：
+
+```bash
+cd /home/ubuntu/wt
+.venv-swanlab/bin/swanlab login
+.venv-swanlab/bin/swanlab verify
+```
+
+API Key 在 SwanLab 账号的 Settings 页面获取。登录成功后，可用 `.venv-swanlab/bin/swanlab sync outputs/train/pi05_d3_right_lora_formal_20261209_1546/swanlog/run-20261209_160505-k0thl5er` 将本地标量记录上传至云端。同步仅包含 SwanLab 运行记录，不含训练图像数据或模型权重；请在同步前确认项目和账号归属。
