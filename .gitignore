@@ -66,6 +66,7 @@ artifacts/safety/**
 *.pth
 wandb/
 runs/
+outputs/train/
 
 # Locally delivered teleoperation SDKs, binaries, logs, and captures
 teleoperator/qnbot_sdk_v1.2/
