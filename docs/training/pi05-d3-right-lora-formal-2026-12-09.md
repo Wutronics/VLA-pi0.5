@@ -60,3 +60,5 @@ cd /home/ubuntu/wt
 ```
 
 API Key 在 SwanLab 账号的 Settings 页面获取。登录成功后，可用 `.venv-swanlab/bin/swanlab sync outputs/train/pi05_d3_right_lora_formal_20261209_1546/swanlog/run-20261209_160505-k0thl5er` 将本地标量记录上传至云端。同步仅包含 SwanLab 运行记录，不含训练图像数据或模型权重；请在同步前确认项目和账号归属。
+
+已于 2026-12-09 确认本机登录账号为 `Wutronics`，首轮同步到 SwanLab 云端 `Wutronics/d3-pi05` 项目，实验 ID 为 `tc0yoomr`，首轮上传 607 条记录。云端实验地址：<https://swanlab.cn/@Wutronics/d3-pi05/runs/tc0yoomr>。`pi05-d3-swanlab-sync-20261209.service` 每 60 秒使用该 ID 增量同步，训练结束后再执行最后一次同步；这与训练进程和本地桥接器相互独立。
